@@ -1,8 +1,8 @@
-# F2H2-nx
+# Fear & Hunger 2: Termina for Nintendo Switch
 
-Play **Fear & Hunger 2: Termina** offline on a first-generation Nintendo Switch. This unofficial port includes the Switch launcher source and a converter for the [Windows game sold by Miro Haverinen](https://mirohaver.itch.io/fear-hunger-termina).
+Play **Fear & Hunger 2: Termina** offline on a first-generation Nintendo Switch with Atmosphère. This unofficial port combines a native homebrew launcher with a converter for your own [Windows copy of Termina](https://mirohaver.itch.io/fear-hunger-termina).
 
-You supply the game. The converter builds the launcher on your computer, checks your files, and creates a folder ready to copy to microSD. It requires no console keys.
+The converter builds the launcher on your computer, checks your game files and creates a folder ready to copy to microSD. It requires no console keys.
 
 ## What you need
 
