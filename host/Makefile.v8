@@ -1,4 +1,4 @@
-# fh-nx host with V8 (switch-v8 15.0.243, full JIT) in place of QuickJS: make -f Makefile.v8
+# F2H2-nx host with V8 (switch-v8 15.0.243, full JIT) in place of QuickJS: make -f Makefile.v8
 # The bindings compile unchanged against v8/quickjs.h (the QuickJS API subset on V8, v8/qjs_v8.cc).
 # V8PKG: the extracted switch-v8 package (headers + libv8_monolith.a etc., see build/v8spike).
 DEVKITPRO ?= /opt/devkitpro
@@ -7,18 +7,30 @@ PORTLIBS  := $(DEVKITPRO)/portlibs/switch
 CC        := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-gcc
 CXX       := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-g++
 ARCH      := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
+ENGINE    ?= v8
 B         := build_v8
-INC       := -Iv8 -I$(DEVKITPRO)/libnx/include -I$(PORTLIBS)/include -I../third_party/imgui -I../third_party/stb
-CFLAGS    := -O2 -g $(ARCH) -D__SWITCH__ -DFH_V8 $(INC) -D_GNU_SOURCE -Wall -Wno-unused-parameter -Wno-unused-function $(EXTRA_CFLAGS)
+NAME      := F2H2-nx
+JS_INC    := -DFH_V8 -Iv8
+JS_HDR    := v8/quickjs.h
+V8_CHUNK_CTOR := _ZN2v88internal11MemoryChunkC1ENS_4base5FlagsINS1_4FlagEmmEEPNS0_8BasePageE
+JS_OBJ    := $(B)/qjs_v8.o $(B)/horizon_large_page.o
+JS_LIBS   := -Wl,--wrap=$(V8_CHUNK_CTOR) -Wl,--start-group -lv8_monolith -labsl -lchrome_zlib -lcompression_utils_portable -Wl,--end-group
+.DEFAULT_GOAL := $(B)/$(NAME).nro
+INC       := $(JS_INC) -I$(DEVKITPRO)/libnx/include -I$(PORTLIBS)/include -I../third_party/imgui -I../third_party/stb
+CFLAGS    := -O2 -g $(ARCH) -D__SWITCH__ $(INC) -D_GNU_SOURCE -Wall -Wno-unused-parameter -Wno-unused-function $(EXTRA_CFLAGS)
 LDFLAGS   := -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -L$(DEVKITPRO)/libnx/lib -L$(PORTLIBS)/lib -L$(V8PKG)/lib
 
-$(B)/fh-nx.nro: $(B)/fh-nx.elf $(B)/fh-nx.nacp
-	$(DEVKITPRO)/tools/bin/elf2nro $< $@ --icon=icon.jpg --nacp=$(B)/fh-nx.nacp
-$(B)/fh-nx.nacp:
+$(B)/$(NAME).nro: $(B)/$(NAME).elf $(B)/$(NAME).nacp
+	$(DEVKITPRO)/tools/bin/elf2nro $< $@ --icon=$(DEVKITPRO)/libnx/default_icon.jpg --nacp=$(B)/$(NAME).nacp
+$(B)/$(NAME).nacp: Makefile.v8 src/termina.h
 	@mkdir -p $(B)
-	$(DEVKITPRO)/tools/bin/nacptool --create "Fear & Hunger" "Happy Paintings" "1.2.1" $@
+	$(DEVKITPRO)/tools/bin/nacptool --create "Fear & Hunger 2: Termina" "F2H2-nx (unofficial)" "$(shell awk '/F2H2_VERSION/ {gsub(/"/,"",$$3); print $$3}' src/termina.h)" $@
 
-$(B)/qjs_v8.o: v8/qjs_v8.cc v8/quickjs.h v8/hz_pool.h v8/hz_platform.inc
+$(B)/horizon_large_page.o: v8/horizon_large_page.cc Makefile.v8 $(V8PKG)/include/v8-version.h
+	@mkdir -p $(B)
+	$(CXX) $(ARCH) -std=c++20 -O2 -g -Wall -I$(V8PKG)/include -DV8_CHUNK_CTOR='"$(V8_CHUNK_CTOR)"' -c $< -o $@
+
+$(B)/qjs_v8.o: v8/qjs_v8.cc src/termina.h v8/quickjs.h v8/hz_pool.h v8/hz_platform.inc Makefile.v8
 	@mkdir -p $(B)
 	$(CXX) $(ARCH) -fno-rtti -fno-exceptions -std=c++20 -O2 -g -D__SWITCH__ -D_DEFAULT_SOURCE -Wall -Wno-unused-parameter \
 	    -Wno-deprecated-declarations -Iv8 -I$(DEVKITPRO)/libnx/include -I$(V8PKG)/include -c $< -o $@
@@ -29,16 +41,19 @@ AUDIO_INC  := -I../third_party/vorbis/include -I../third_party/vorbis/lib -I../t
 THIRD_OBJ  := $(addsuffix .o,$(addprefix $(B)/tp_,$(notdir $(VORBIS_SRC) $(OGG_SRC))))
 $(foreach f,$(VORBIS_SRC) $(OGG_SRC),$(eval $(B)/tp_$(notdir $(f)).o: $(f).c ; @mkdir -p $(B) ; $(CC) $(CFLAGS) $(AUDIO_INC) -w -c $$< -o $$@))
 
+$(B)/main.o: src/frame_metrics.h src/js_alloc.h
+$(B)/nx_common.o: src/save_io.h src/save_lz.h
+$(B)/js_alloc.o: src/js_alloc.h
 $(B)/js_canvas.o: CFLAGS += -O3 -ffast-math
-$(B)/%.o: src/%.c src/js_gl.h src/js_canvas.h src/nx_common.h src/audio_mix.h src/audio_out.h src/cpu_boost.h src/video.h src/gl_consts.inc v8/quickjs.h
+$(B)/%.o: src/%.c src/js_gl.h src/js_canvas.h src/nx_common.h src/audio_mix.h src/audio_out.h src/cpu_boost.h src/termina.h src/video.h src/gl_consts.inc $(JS_HDR)
 	@mkdir -p $(B)
 	$(CC) $(CFLAGS) $(AUDIO_INC) -c $< -o $@
 
-CXXFLAGS_HOST := -DFH_V8 -DIMGUI_DISABLE_DEBUG_TOOLS -DIMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS -std=gnu++17 -O2 -g $(ARCH) -D__SWITCH__ $(INC) -w
+CXXFLAGS_HOST := -DIMGUI_DISABLE_DEBUG_TOOLS -DIMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS -std=gnu++20 -O2 -g $(ARCH) -D__SWITCH__ $(INC) -w
 MODS_SRC := src/mods.cpp src/mods_menu.cpp ../src/vfs/Vfs.cpp ../src/vfs/ModManager.cpp ../src/core/Json.cpp ../src/menu/ModMenuModel.cpp ../src/menu/ControlsModel.cpp ../src/menu/SettingsModel.cpp ../src/menu/ModMenuUi.cpp ../src/menu/DebugModel.cpp ../third_party/imgui/imgui.cpp ../third_party/imgui/imgui_draw.cpp ../third_party/imgui/imgui_tables.cpp ../third_party/imgui/imgui_widgets.cpp
 MODS_OBJ := $(addprefix $(B)/mods_,$(addsuffix .o,$(notdir $(basename $(MODS_SRC)))))
 MODS_HDR := $(wildcard ../src/*/*.hpp)   # the shared mod / menu headers: a stale object with an old struct layout crashes
-$(foreach f,$(MODS_SRC),$(eval $(B)/mods_$(notdir $(basename $(f))).o: $(f) src/mods.h src/mods_state.hpp src/mods_menu.h src/cpu_boost.h v8/quickjs.h $(MODS_HDR) ; @mkdir -p $(B) ; $(CXX) $(CXXFLAGS_HOST) -c $$< -o $$@))
+$(foreach f,$(MODS_SRC),$(eval $(B)/mods_$(notdir $(basename $(f))).o: $(f) src/mods.h src/mods_state.hpp src/mods_menu.h src/termina.h src/cpu_boost.h $(JS_HDR) $(MODS_HDR) ; @mkdir -p $(B) ; $(CXX) $(CXXFLAGS_HOST) -c $$< -o $$@))
 
 # the port's scripts inside the NRO (main.c run_script)
 $(B)/js_embed.o: src/js_embed.S js/env.js js/boot.js
@@ -46,9 +61,9 @@ $(B)/js_embed.o: src/js_embed.S js/env.js js/boot.js
 	$(CC) $(ARCH) -c $< -o $@
 
 HOST_OBJ := $(addprefix $(B)/,main.o cpu_boost.o nx_common.o js_gl.o js_canvas.o audio_mix.o audio_out.o video.o js_embed.o)
-$(B)/fh-nx.elf: $(HOST_OBJ) $(MODS_OBJ) $(THIRD_OBJ) $(B)/qjs_v8.o $(B)/fh-nx.nacp
-	$(CXX) $(HOST_OBJ) $(B)/qjs_v8.o $(THIRD_OBJ) $(MODS_OBJ) $(LDFLAGS) -Wl,-Map,$(B)/fh-nx.map \
-	    -Wl,--start-group -lv8_monolith -labsl -lchrome_zlib -lcompression_utils_portable -Wl,--end-group \
+$(B)/$(NAME).elf: $(HOST_OBJ) $(MODS_OBJ) $(THIRD_OBJ) $(JS_OBJ) $(B)/$(NAME).nacp
+	$(CXX) $(HOST_OBJ) $(JS_OBJ) $(THIRD_OBJ) $(MODS_OBJ) $(LDFLAGS) -Wl,-Map,$(B)/$(NAME).map \
+	    $(JS_LIBS) \
 	    -lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d -lbz2 -lz \
 	    -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lnx -lm -o $@
 clean:

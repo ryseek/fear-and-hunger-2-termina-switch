@@ -1,7 +1,6 @@
-/* See audio_mix.h. Each playing sound is a "voice" with its own libvorbis decoder over the sound's
- * compressed bytes, decoded on demand in chunks as the mixer reads it, so a five-minute BGM starts at
- * once and costs a few MB. Sources are linearly resampled to 48 kHz; looping seeks the decoder to the
- * loop start. All voice state is guarded by one mutex (JS thread calls in, audio thread mixes). */
+/* See audio_mix.h. Voices stream Ogg Vorbis in chunks or read shared, decoded short effects.
+ * Sources are linearly resampled to 48 kHz; looping seeks the decoder to the loop start.
+ * All voice state is guarded by one mutex (JS thread calls in, audio thread mixes). */
 #include "audio_mix.h"
 void fh_log(const char *fmt, ...);   /* main.c */
 
@@ -38,10 +37,27 @@ typedef struct {
     int64_t frames;
     int used;                           /* references: MV loads a sound effect again for every play, the same bytes share one */
     int is_pcm;                         /* data is decoded interleaved stereo float (audio_mix_add_pcm), not Ogg Vorbis */
+    float *effect;                      /* optional decoded stereo copy, owned until the last release */
+    int effect_frames;                  /* contiguous prefix, only playable when it covers all frames */
+    int played;                         /* a previous voice started at frame zero */
 } Sound;
 
 #define MAX_SOUNDS 512
 static Sound g_sounds[MAX_SOUNDS];
+enum { MAX_EFFECT_FRAMES = 16384, EFFECT_BUDGET = 2 * 1024 * 1024 };
+enum { MAX_REPLAY_FRAMES = 57344, REPLAY_BUDGET = 4 * 1024 * 1024 };
+static size_t g_effect_bytes, g_replay_bytes;
+
+static void sound_free(Sound *s) {
+    if (s->effect) {
+        size_t bytes = (size_t)s->frames * 2 * sizeof(float);
+        if (s->frames <= MAX_EFFECT_FRAMES) g_effect_bytes -= bytes;
+        else g_replay_bytes -= bytes;
+        free(s->effect);
+    }
+    free(s->data);
+    memset(s, 0, sizeof *s);
+}
 
 typedef struct { const uint8_t *data; size_t size, pos; } MemSrc;
 
@@ -65,6 +81,44 @@ static int mem_close(void *ds) { return 0; }
 static long mem_tell(void *ds) { return (long)((MemSrc *)ds)->pos; }
 static const ov_callbacks k_mem_cb = {mem_read, mem_seek, mem_close, mem_tell};
 
+/* Message sounds can restart for each character. Reuse the decoder already
+ * open during load, outside the audio lock. Keep the original bytes for exact
+ * deduplication, and fall back to streaming if the optional copy fails. */
+static float *decode_effect(OggVorbis_File *vf, int channels, int64_t frames) {
+    if (frames <= 0 || frames > MAX_EFFECT_FRAMES || channels < 1 || channels > 2 || ov_streams(vf) != 1) return NULL;
+    size_t bytes = (size_t)frames * 2 * sizeof(float);
+    AM_LOCK(&g_mutex);
+    int fits = g_effect_bytes + bytes <= EFFECT_BUDGET;
+    AM_UNLOCK(&g_mutex);
+    if (!fits || ov_pcm_seek(vf, 0)) return NULL;
+    float *copy = malloc(bytes);
+    if (!copy) return NULL;
+    int pos = 0;
+    while (pos < frames) {
+        float **pcm;
+        int bs;
+        long n = ov_read_float(vf, &pcm, (int)frames - pos, &bs);
+        if (n <= 0) { free(copy); return NULL; }
+        for (long i = 0; i < n; ++i, ++pos) {
+            copy[2 * pos] = pcm[0][i];
+            copy[2 * pos + 1] = pcm[channels - 1][i];
+        }
+    }
+    return copy;
+}
+
+/* Reserve space only on a repeat play, on the JS thread under the existing
+ * voice lock. One-off sounds leave the budget available for e.g. footsteps.
+ * No additional decoding or allocation is required on the mixer thread. */
+static void prepare_replay(Sound *s, OggVorbis_File *vf) {
+    if (s->effect || s->frames <= MAX_EFFECT_FRAMES || s->frames > MAX_REPLAY_FRAMES) return;
+    if (!s->played) { s->played = 1; return; }
+    size_t bytes = (size_t)s->frames * 2 * sizeof(float);
+    if (g_replay_bytes + bytes > REPLAY_BUDGET || ov_streams(vf) != 1) return;
+    s->effect = malloc(bytes);
+    if (s->effect) g_replay_bytes += bytes;
+}
+
 /* ---- voices -------------------------------------------------------------------------------------- */
 
 #define MAX_VOICES 24
@@ -75,6 +129,7 @@ typedef struct {
     OggVorbis_File vf;
     MemSrc src;
     int vf_open, channels, rate, eof;
+    int cache_from_zero;                /* sequential Vorbis read, no intervening seeks */
     int64_t total;
     int loop;
     double loop_start, loop_end;        /* source frames */
@@ -133,12 +188,25 @@ static void voice_fill(Voice *v, int keep) {
         v->dec_next += n;
     }
     v->buf_len = base + got;
+    /* A stopped or overlapping voice may have supplied earlier windows.
+     * Only append newly decoded frames at the contiguous frontier. Skip
+     * the carried interpolation frame, which is already in the copy. */
+    Sound *s = &g_sounds[v->sound];
+    if (v->cache_from_zero && s->effect_frames == v->dec_next - got && v->dec_next <= v->total) {
+        float *dst = s->effect + 2 * s->effect_frames;
+        for (int i = 0; i < got; ++i) {
+            dst[2 * i] = v->buf[0][base + i];
+            dst[2 * i + 1] = v->buf[1][base + i];
+        }
+        s->effect_frames += got;
+    }
 }
 
 static void voice_seek(Voice *v, int64_t frame) {
     if (frame < 0) frame = 0;
     if (frame >= v->total) frame = v->total > 0 ? v->total - 1 : 0;
-    if (!v->pcm) ov_pcm_seek(&v->vf, frame);
+    if (!v->pcm)
+        v->cache_from_zero = ov_pcm_seek(&v->vf, frame) == 0 && frame == 0 && g_sounds[v->sound].effect;
     v->dec_next = frame;
     v->eof = 0;
     v->buf_len = 0;
@@ -215,7 +283,7 @@ void audio_render(int16_t *out, int frames) {
 void audio_shutdown(void) {
     AM_LOCK(&g_mutex);
     for (int i = 0; i < MAX_VOICES; i++) if (g_voices[i].used) voice_free(&g_voices[i]);
-    for (int i = 0; i < MAX_SOUNDS; i++) if (g_sounds[i].used) { free(g_sounds[i].data); memset(&g_sounds[i], 0, sizeof(Sound)); }
+    for (int i = 0; i < MAX_SOUNDS; i++) if (g_sounds[i].used) sound_free(&g_sounds[i]);
     AM_UNLOCK(&g_mutex);
 }
 
@@ -226,7 +294,8 @@ int audio_mix_add_pcm(float *pcm, int64_t frames, int rate) {
     AM_LOCK(&g_mutex);
     int id = 0;
     for (int i = 1; i < MAX_SOUNDS; i++) if (!g_sounds[i].used) { id = i; break; }
-    if (id > 0) g_sounds[id] = (Sound){(uint8_t *)pcm, (size_t)frames * 2 * sizeof(float), 2, rate, frames, 1, 1};
+    if (id > 0) g_sounds[id] = (Sound){.data=(uint8_t *)pcm, .size=(size_t)frames * 2 * sizeof(float),
+                                      .channels=2, .rate=rate, .frames=frames, .used=1, .is_pcm=1};
     AM_UNLOCK(&g_mutex);
     if (!id) free(pcm);
     return id;
@@ -287,6 +356,7 @@ static JSValue au_load(JSContext *ctx, JSValueConst self, int argc, JSValueConst
     }
     AM_UNLOCK(&g_mutex);
     uint8_t *copy = malloc(len);
+    if (!copy) return JS_NULL;
     memcpy(copy, src, len);
     MemSrc ms = {copy, len, 0};
     OggVorbis_File vf;
@@ -294,18 +364,27 @@ static JSValue au_load(JSContext *ctx, JSValueConst self, int argc, JSValueConst
     vorbis_info *vi = ov_info(&vf, -1);
     int ch = vi->channels, rate = (int)vi->rate;
     int64_t total = ov_pcm_total(&vf, -1);
+    float *effect = decode_effect(&vf, ch, total);
     ov_clear(&vf);
-    if (ch < 1 || ch > 2 || rate <= 0 || total <= 0) { free(copy); return JS_NULL; }
+    if (ch < 1 || ch > 2 || rate <= 0 || total <= 0) { free(effect); free(copy); return JS_NULL; }
 
     AM_LOCK(&g_mutex);
     int id = -1;
     for (int i = 1; i < MAX_SOUNDS; i++) if (!g_sounds[i].used) { id = i; break; }
-    if (id > 0) g_sounds[id] = (Sound){copy, len, ch, rate, total, 1};
+    if (id > 0) {
+        if (effect) {
+            size_t bytes = (size_t)total * 2 * sizeof(float);
+            if (g_effect_bytes + bytes <= EFFECT_BUDGET) g_effect_bytes += bytes;
+            else { free(effect); effect = NULL; }
+        }
+        g_sounds[id] = (Sound){.data=copy, .size=len, .channels=ch, .rate=rate, .frames=total,
+                               .used=1, .effect=effect, .effect_frames=effect ? (int)total : 0};
+    }
     int inUse = 0;
     for (int i = 1; i < MAX_SOUNDS; i++) inUse += g_sounds[i].used != 0;
     AM_UNLOCK(&g_mutex);
     static unsigned loads;
-    if (id < 0) { fh_log("audio: sound table full (%d), sound dropped\n", inUse); free(copy); return JS_NULL; }
+    if (id < 0) { fh_log("audio: sound table full (%d), sound dropped\n", inUse); free(effect); free(copy); return JS_NULL; }
     if (++loads % 64 == 0) fh_log("audio: %u sound files loaded, %d in memory\n", loads, inUse);
     return sound_info(ctx, id);
 }
@@ -316,11 +395,39 @@ static JSValue au_release(JSContext *ctx, JSValueConst self, int argc, JSValueCo
     AM_LOCK(&g_mutex);
     if (id > 0 && id < MAX_SOUNDS && g_sounds[id].used && --g_sounds[id].used == 0) {
         for (int i = 0; i < MAX_VOICES; i++) if (g_voices[i].used && g_voices[i].sound == id) voice_free(&g_voices[i]);
-        free(g_sounds[id].data);
-        memset(&g_sounds[id], 0, sizeof(Sound));
+        sound_free(&g_sounds[id]);
     }
     AM_UNLOCK(&g_mutex);
     return JS_UNDEFINED;
+}
+
+/* Reusing a slot must never let a late JS stop, fade or isPlaying query
+ * target the replacement. Return an opaque positive JS int32 for each play. */
+static uint32_t next_voice_id(void) {
+    for (;;) {
+        g_gen = g_gen == INT32_MAX ? 1 : g_gen + 1;
+        int i = 0;
+        while (i < MAX_VOICES && g_voices[i].gen != g_gen) ++i;
+        if (i == MAX_VOICES) return g_gen;
+    }
+}
+
+static int voice_slot(int loop) {
+    int slot = -1;
+    uint32_t oldest = 0;
+    for (int i = 0; i < MAX_VOICES; i++) {
+        const Voice *v = &g_voices[i];
+        if (!v->used) return i;
+        /* Preserve looping music and ambience during bursts of effects. */
+        if (v->loop && !loop) continue;
+        uint32_t age = (g_gen - v->gen) & INT32_MAX;
+        if (slot < 0 || v->loop < g_voices[slot].loop ||
+            (v->loop == g_voices[slot].loop && age > oldest)) {
+            oldest = age;
+            slot = i;
+        }
+    }
+    return slot;
 }
 
 static JSValue au_play(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
@@ -334,19 +441,15 @@ static JSValue au_play(JSContext *ctx, JSValueConst self, int argc, JSValueConst
     int voice = 0;
     if (id > 0 && id < MAX_SOUNDS && g_sounds[id].used) {
         Sound *s = &g_sounds[id];
-        int slot = -1;
-        for (int i = 0; i < MAX_VOICES; i++) if (!g_voices[i].used) { slot = i; break; }
-        if (slot < 0) {                              /* all busy: steal the oldest voice */
-            uint32_t oldest = 0xffffffffu;
-            for (int i = 0; i < MAX_VOICES; i++) if (g_voices[i].gen < oldest) { oldest = g_voices[i].gen; slot = i; }
-            voice_free(&g_voices[slot]);
-        }
+        int slot = voice_slot(loop);
+        if (slot < 0) { AM_UNLOCK(&g_mutex); return JS_NewInt32(ctx, 0); }
         Voice *v = &g_voices[slot];
-        memset(v, 0, sizeof *v);
+        if (v->used) voice_free(v);
         v->src = (MemSrc){s->data, s->size, 0};
-        if (s->is_pcm || ov_open_callbacks(&v->src, &v->vf, NULL, 0, k_mem_cb) == 0) {
-            v->vf_open = !s->is_pcm;
-            v->pcm = s->is_pcm ? (const float *)s->data : NULL;
+        if (s->is_pcm) v->pcm = (const float *)s->data;
+        else if (s->effect_frames == s->frames) v->pcm = s->effect;
+        if (v->pcm || ov_open_callbacks(&v->src, &v->vf, NULL, 0, k_mem_cb) == 0) {
+            v->vf_open = !v->pcm;
             v->used = 1;
             v->sound = id;
             v->channels = s->channels;
@@ -362,13 +465,19 @@ static JSValue au_play(JSContext *ctx, JSValueConst self, int argc, JSValueConst
             v->pan = pan;
             v->buf[0] = malloc(sizeof(float) * CHUNK);
             v->buf[1] = malloc(sizeof(float) * CHUNK);
-            v->gen = ++g_gen;
+            if (!v->buf[0] || !v->buf[1]) {
+                voice_free(v);
+                AM_UNLOCK(&g_mutex);
+                return JS_NewInt32(ctx, 0);
+            }
+            v->gen = next_voice_id();
             double start = off * s->rate;
             if (start < 0) start = 0;
             if (start >= (double)s->frames) start = 0;
             v->pos = start;
+            if (v->vf_open && start < 1) prepare_replay(s, &v->vf);
             voice_seek(v, (int64_t)start);
-            voice = slot + 1;
+            voice = (int)v->gen;
         } else {
             memset(v, 0, sizeof *v);
         }
@@ -380,8 +489,10 @@ static JSValue au_play(JSContext *ctx, JSValueConst self, int argc, JSValueConst
 static Voice *voice_of(JSContext *ctx, JSValueConst a) {
     int32_t n = 0;
     JS_ToInt32(ctx, &n, a);
-    if (n < 1 || n > MAX_VOICES || !g_voices[n - 1].used) return NULL;
-    return &g_voices[n - 1];
+    if (n <= 0) return NULL;
+    for (int i = 0; i < MAX_VOICES; ++i)
+        if (g_voices[i].gen == (uint32_t)n && g_voices[i].used) return &g_voices[i];
+    return NULL;
 }
 static JSValue au_stop(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
     AM_LOCK(&g_mutex);

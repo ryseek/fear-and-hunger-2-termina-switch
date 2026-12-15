@@ -7,3 +7,6 @@
  * 1 MB chunks, anything larger goes to malloc. It also reports true usable sizes, which lets QuickJS grow
  * strings in place. The runtime must only ever be used from the thread that created it. */
 const JSMallocFunctions *js_fast_malloc_functions(void);
+
+/* Live payload capacity owned by the QuickJS heap, excluding free pool slots. */
+size_t js_fast_live_bytes(void);

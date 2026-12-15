@@ -61,7 +61,9 @@ int audio_out_start(void) {
         memset(&g_buf[i], 0, sizeof g_buf[i]);
     }
     g_stop = 0;
-    if (R_FAILED(threadCreate(&g_thread, out_thread, NULL, NULL, 0x10000, 0x20, 1))) return -2;
+    /* Vorbis uses stack workspace while a sound is streaming. Leave
+     * headroom for several concurrent voices on large map transitions. */
+    if (R_FAILED(threadCreate(&g_thread, out_thread, NULL, NULL, 0x80000, 0x20, 1))) return -2;
     threadStart(&g_thread);
     g_running = 1;
     return 0;

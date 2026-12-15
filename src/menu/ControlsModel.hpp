@@ -2,8 +2,8 @@
 #include <string>
 #include <vector>
 
-// Which Switch button triggers which game action. The defaults follow Ley's Gamepad Controller Scheme (Nexus mods/132) laid out
-// by Nintendo's button positions; the player changes them in the mods menu and they are kept in controls.ini.
+// Termina's gamepad and keyboard actions, saved in controls.ini. The host supplies
+// movement, the extra + menu shortcut and the - overlay shortcut separately.
 class ControlsModel {
 public:
     struct Action {

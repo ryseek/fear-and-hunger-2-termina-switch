@@ -1,11 +1,12 @@
-/* fh-nx native host: EGL/GLES2 window, QuickJS runtime, WebGL1 + Canvas 2D + file bindings, a browser
- * shim. Runs js/env.js then js/boot.js from sdmc:/switch/fh-nx/ against the game's www/ tree.
- * Everything that touches JS or GL happens on one worker thread (QuickJS wants a big stack, and the
- * GL context must stay on the thread that made it current); the main thread polls the pad. */
+/* F2H2-nx. V8 and EGL run together on the game thread. The main thread owns
+ * controllers and the applet lifecycle. Based on r4lix/fh-nx. */
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include "termina.h"
 
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -15,6 +16,7 @@
 #include "audio_out.h"
 #include "video.h"
 #include "cpu_boost.h"
+#include "frame_metrics.h"
 #include "js_alloc.h"
 #include "js_canvas.h"
 #include "js_gl.h"
@@ -23,12 +25,29 @@
 #include "nx_common.h"
 #include "quickjs.h"
 
-#define BASE "sdmc:/switch/fh-nx"
+#define BASE F2H2_BASE
 #define WIDTH 1280
 #define HEIGHT 720
 
 static FILE *g_log;
 static volatile int g_quit;
+/* One producer (game thread) and one consumer (applet thread). One report
+ * every 10 seconds. Keep SD flush latency out of gameplay and the samples. */
+static char metric_line[3072];
+static atomic_bool metric_pending;
+
+static void flush_metrics(void) {
+    if (!atomic_load_explicit(&metric_pending, memory_order_acquire)) return;
+    if (g_log) {
+        fputs(metric_line, g_log);
+        fflush(g_log);
+    }
+    atomic_store_explicit(&metric_pending, false, memory_order_release);
+}
+
+#define PROFILE_MODS BASE "/mods"
+#define PROFILE_INI BASE "/mods.ini"
+#define SESSION_LOG BASE "/log.txt"
 
 /* pad state, written by the main thread, read by the worker through nx.pad() */
 static volatile u64 g_buttons;
@@ -36,9 +55,8 @@ static volatile int g_stick[4];
 static volatile int g_touch, g_touch_x, g_touch_y;       /* touch screen, 1280x720 pixels */
 static volatile int g_menu_req;                          /* set by the main thread: hold - for 2 s */
 static volatile int g_mute;                              /* frames of pad input hidden from the game after the menu closes */
-static volatile int g_relaunch;
-static volatile u64 g_js_since;                         /* tick count when the current frame's JS started, 0 outside JS */                          /* Apply: start this NRO again so the mods take effect */
-static char g_nro[512];
+static volatile u64 g_js_since;                         /* tick count when the current frame's JS started, 0 outside JS */
+
 
 static void say(const char *fmt, ...) {
     va_list a;
@@ -140,7 +158,7 @@ static char g_err[900];
 static JSValue nx_show_error(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
     const char *s = argc ? JS_ToCString(ctx, argv[0]) : NULL;
     if (s && !s[0]) g_err[0] = 0;                    /* "" takes the box away (scripted tests that go on) */
-    else if (s) snprintf(g_err, sizeof g_err, "The game stopped because of an error.\n\n%.600s\n\nPress + to quit. log.txt in sdmc:/switch/fh-nx has the details.", s);
+    else if (s) snprintf(g_err, sizeof g_err, "The game stopped because of an error.\n\n%.600s\n\nPress + to quit. " SESSION_LOG " has the details.", s);
     if (s) JS_FreeCString(ctx, s);
     return JS_UNDEFINED;
 }
@@ -186,7 +204,7 @@ static int run_file(JSContext *ctx, const char *path) {
 }
 
 /* The port's scripts are built into the NRO (src/js_embed.S): the release is the .nro alone, and an old js/ folder left on the
-   SD card by an earlier release cannot run with a newer NRO. Development: with sdmc:/switch/fh-nx/js/use_sd_js present, the
+   SD card by an earlier release cannot run with a newer NRO. Development: with BASE/js/use_sd_js present, the
    scripts in that folder run instead (tools/dev_*.sh upload them and the marker). */
 extern const char fh_env_js[], fh_env_js_end[], fh_boot_js[], fh_boot_js_end[];
 static int run_script(JSContext *ctx, const char *name, const char *start, const char *end) {
@@ -236,45 +254,95 @@ static void debug_menu_close(JSContext *ctx, JSValueConst g) {
 
 /* ---- performance overlay (System tab) ------------------------------------------------------------ */
 
-typedef struct { u64 t0, frames, js, swap, worst, prev_end; char text[512]; } Overlay;
+/* Graphics.render signals actual draws only. Multiple renders in one tick
+ * still lead to only one swap, and neither ImGui nor offscreen work counts. */
+static int s_presented;
+static JSValue nx_presented(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    s_presented = 1;
+    return JS_UNDEFINED;
+}
 
-/* Once a second: the text shown in the corner. boot.js __overlayLine adds the scene and map. */
-static void overlay_update(Overlay *o, JSContext *ctx, JSValueConst g, JSRuntime *rt) {
-    u64 now = armGetSystemTick(), f = armGetSystemTickFreq();
-    if (o->t0 && now - o->t0 < f) return;
-    double secs = o->t0 ? (double)(now - o->t0) / f : 1, ms = 1000.0 / f, n = o->frames ? (double)o->frames : 1;
+static void scene_label(char *buf, size_t size, JSContext *ctx, JSValueConst g) {
+    buf[0] = 0;
+    if (g_err[0]) return;
+    JSValue fn = JS_GetPropertyStr(ctx, g, "__overlayLine");
+    if (JS_IsFunction(ctx, fn)) {
+        JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 0, NULL);
+        if (JS_IsString(r)) {
+            const char *line = JS_ToCString(ctx, r);
+            if (line) {
+                snprintf(buf, size, "%s", line);
+                JS_FreeCString(ctx, line);
+                for (char *p = buf; *p; ++p) if ((unsigned char)*p < 32) *p = ' ';
+            }
+        }
+        if (JS_IsException(r)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, fn);
+}
+
+static void overlay_update(char *text, size_t size, FrameReport r, const char *scene, JSRuntime *rt) {
+#ifdef FH_V8
     JSMemoryUsage u;
     JS_ComputeMemoryUsage(rt, &u);
-    const char *line = NULL;
-    JSValue fn = JS_GetPropertyStr(ctx, g, "__overlayLine"), r = JS_UNDEFINED;
-    if (JS_IsFunction(ctx, fn)) {
-        r = JS_Call(ctx, fn, JS_UNDEFINED, 0, NULL);
-        if (JS_IsString(r)) line = JS_ToCString(ctx, r);
-    }
-#ifdef FH_V8
+    const double heap_mb = u.malloc_size / 1048576.0;
     const char *eng = "V8";
 #else
+    const double heap_mb = js_fast_live_bytes() / 1048576.0;
     const char *eng = "QuickJS";
 #endif
     char cpu[32];
-    if (cpu_boost_is_off()) snprintf(cpu, sizeof cpu, "cpu clock off");
-    else snprintf(cpu, sizeof cpu, "cpu %d MHz%s", cpu_boost_current_mhz(), cpu_boost_is_auto() ? " (auto)" : "");
-    snprintf(o->text, sizeof o->text,
-             "%.0f fps   worst frame %.1f ms\ngame %.1f ms   screen wait %.1f ms\n%s   heap %.0f MB   %s%s%s",
-             o->t0 ? o->frames / secs : 0.0, (double)o->worst * ms, (double)o->js * ms / n, (double)o->swap * ms / n, eng,
-             u.malloc_size / 1048576.0, cpu, line ? "\n" : "",
-             line ? line : "");
-    if (line) JS_FreeCString(ctx, line);
-    JS_FreeValue(ctx, r);
-    JS_FreeValue(ctx, fn);
-    o->t0 = now; o->frames = o->js = o->swap = o->worst = 0;
+    if (cpu_boost_is_off()) snprintf(cpu, sizeof cpu, "CPU override off");
+    else snprintf(cpu, sizeof cpu, "CPU %d MHz%s", cpu_boost_current_mhz(), cpu_boost_is_auto() ? " (auto)" : "");
+    snprintf(text, size,
+             "%.1f drawn fps   %.1f loops/s   %u/%u over 25 ms\n"
+             "p95 %.1f ms   worst %.1f ms\n"
+             "game %.1f ms   swap %.1f ms per loop\n%s   heap %.0f MB   %s\n%s",
+             r.fps, r.loop_hz, r.slow, r.count, r.p95_ms, r.worst_ms, r.js_ms, r.swap_ms, eng,
+             heap_mb, cpu, scene);
+}
+
+/* Batch one log write per ten active seconds, plus the final partial window.
+ * GL and JS work include skipped ticks, so their costs are per loop. */
+static void log_metrics(FrameReport r, const char *scene, JSRuntime *rt, uint64_t frequency) {
+    JsGlStats gs;
+    js_gl_stats(&gs, 1);
+    const double n = r.loops, ms = 1000.0 / frequency / n;
+    const char *engine_stats = "";
+#ifdef FH_V8
+    engine_stats = JS_V8Stats(rt);
+#endif
+    char line[3072];
+    snprintf(line,sizeof line,"[host] %.2f s, %u drawn (%.1f fps), %u loops (%.1f/s), p95 %.2f ms, worst %.2f ms, "
+        "over 25 ms %u/%u, end scene %s\n"
+        "  per loop: JS+GL %.2f ms, swap %.2f ms, GL upload %.2f ms [%.1f calls, %.2f MB], draw %.2f ms [%.0f calls], "
+        "buffer %.2f ms, audio played %.1f s%s%s\n",
+        r.seconds, r.drawn, r.fps, r.loops, r.loop_hz, r.p95_ms, r.worst_ms, r.slow, r.count, scene,
+        r.js_ms, r.swap_ms, (double)gs.upload_ticks * ms, gs.upload_n / n, gs.upload_bytes / n / 1048576.0,
+        (double)gs.draw_ticks * ms, gs.draw_n / n, (double)gs.buffer_ticks * ms, audio_out_played() / 48000.0,
+        engine_stats[0] ? "\n  V8 " : "", engine_stats);
+    /* Finish the partial window synchronously on exit. */
+    if (g_quit || atomic_load_explicit(&metric_pending,memory_order_acquire)) {
+        say("%s",line);
+        return;
+    }
+    if (g_log) {
+        memcpy(metric_line,line,strlen(line)+1);
+        atomic_store_explicit(&metric_pending,true,memory_order_release);
+    }
+}
+
+static void clear_backdrop(void) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
 }
 
 /* ---- worker ------------------------------------------------------------------------------------- */
 
-/* One run of the game: a fresh QuickJS runtime booting MV. Returns 1 when the mods menu asked for a restart (Apply),
- * so the same process starts the game again with the new mod set; 0 when the app should exit. */
-#ifdef FH_V8
 /* Launched from the album (applet mode): the V8 build is meant for full memory mode (launch through a game, holding R), where it
  * has its JIT and ~3 GB. In applet mode it would have no JIT and far too little memory for the game, so it says so instead of
  * starting. + quits (the main thread's error-box check). */
@@ -284,14 +352,11 @@ static int applet_mode(void) {
     AppletType t = appletGetAppletType();
     return t != AppletType_Application && t != AppletType_SystemApplication;
 }
-static void applet_screen(void) {
-    say("applet mode (type %d): asking for a full memory launch\n", (int)appletGetAppletType());
-    mods_init(BASE "/www", BASE "/mods", BASE "/mods.ini");
-    if (!menu_init(BASE "/www/fonts/Eczar-Regular.ttf", "Fear & Hunger")) return;
-    snprintf(g_err, sizeof g_err,
-             "Fear & Hunger needs full memory mode.\n\nIt was started from the album, where the game does not have enough memory "
-             "to run. Close it, then hold R while starting any game: the homebrew menu opens in full memory mode, and Fear & "
-             "Hunger runs at full speed from there.\n\nPress + to quit.");
+static void startup_message(const char *text) {
+    say("%s\n", text);
+    mods_init(BASE "/www", PROFILE_MODS, PROFILE_INI);
+    if (!menu_init(NULL, F2H2_TITLE)) return;  /* built-in font even if www is missing */
+    snprintf(g_err, sizeof g_err, "%s\n\nPress + to quit.", text);
     while (!g_quit) {
         glClearColor(0.f, 0.f, 0.f, 1.f);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -300,20 +365,46 @@ static void applet_screen(void) {
         svcSleepThread(16000000ULL);
     }
 }
+
+#ifndef FH_V8
+/* QuickJS-NG's default entropy source is /dev/urandom, which Horizon lacks. */
+static int switch_random_bytes(void *opaque, uint8_t *buf, size_t len) {
+    randomGet(buf, len);
+    return 0;
+}
 #endif
 
 static int run_session(void) {
     int restart = 0;
-    JSRuntime *rt = JS_NewRuntime2(js_fast_malloc_functions(), NULL);       /* pool allocator: see js_alloc.h */
+#ifdef FH_V8
+    JSRuntime *rt = JS_NewRuntime2(NULL, NULL);
+#else
+    const JSRuntimeOptions options = {
+        .version = JS_RUNTIME_OPTIONS_VERSION,
+        .malloc_functions = js_fast_malloc_functions(),
+        .random_bytes = switch_random_bytes,
+    };
+    JSRuntime *rt = JS_NewRuntime3(&options);
+#endif
+    if (!rt) {
+        startup_message("JavaScript runtime initialization failed.");
+        return 0;
+    }
     JS_SetMaxStackSize(rt, 8u << 20);
-    s_rt = rt;
     JSContext *ctx = JS_NewContext(rt);
+    if (!ctx) {
+        JS_FreeRuntime(rt);
+        startup_message("JavaScript context initialization failed.");
+        return 0;
+    }
+    s_rt = rt;
 
     JSValue g = JS_GetGlobalObject(ctx);
     JSValue nx = JS_NewObject(ctx);
     nx_common_init(ctx, nx, BASE "/www", log_line);
     JS_SetPropertyStr(ctx, nx, "saveDir", JS_NewString(ctx, BASE "/save"));
     JS_SetPropertyStr(ctx, nx, "pad", JS_NewCFunction(ctx, nx_pad, "pad", 0));
+    JS_SetPropertyStr(ctx, nx, "presented", JS_NewCFunction(ctx, nx_presented, "presented", 0));
     JS_SetPropertyStr(ctx, nx, "openMenu", JS_NewCFunction(ctx, nx_open_menu, "openMenu", 0));
     JS_SetPropertyStr(ctx, nx, "gc", JS_NewCFunction(ctx, nx_gc, "gc", 0));
     JS_SetPropertyStr(ctx, nx, "quit", JS_NewCFunction(ctx, nx_quit, "quit", 0));
@@ -333,7 +424,7 @@ static int run_session(void) {
     js_canvas_init(ctx, nx);
     js_audio_init(ctx, nx);
     js_video_init(ctx, nx);
-    say("mods: %d found\n", mods_init(BASE "/www", BASE "/mods", BASE "/mods.ini"));
+    say("mods: %d found\n", mods_init(BASE "/www", PROFILE_MODS, PROFILE_INI));
     mods_js_init(ctx, nx);
     {
         int arc = audio_out_start();
@@ -344,12 +435,28 @@ static int run_session(void) {
     int ok = run_script(ctx, "env.js", fh_env_js, fh_env_js_end) && run_script(ctx, "boot.js", fh_boot_js, fh_boot_js_end);
     JSValue tick = JS_GetPropertyStr(ctx, g, "__tick");
     int errors = 0;
-    u64 frames = 0, t_js = 0, t_swap = 0;
-    u64 t0 = armGetSystemTick();
-    Overlay ov = {0};
-    int menu_ok = menu_init(BASE "/www/fonts/Eczar-Regular.ttf", "Fear & Hunger"), menu_open = 0;
+    const u64 frequency = armGetSystemTickFreq();
+    FrameClock clock = {0};
+    uint64_t deadline = 0;
+    int first_tick = 1;
+    FrameMetrics log_window = {0}, overlay_window = {0};
+    char overlay_text[512] = "Measuring frame times...", scene[256] = "";
+    js_gl_stats(NULL, 1);
+    int menu_ok = menu_init(F2H2_FONT, F2H2_TITLE), menu_open = 0;
     say("mods menu: %s\n", menu_ok ? "ready (hold - for 2 s)" : "unavailable");
 
+    if (!ok || !JS_IsFunction(ctx, tick)) {
+        say("Startup failed. See script errors above.\n");
+        if (!g_err[0]) snprintf(g_err, sizeof g_err, "Termina failed to start. See " SESSION_LOG " for the script error.\n\nPress + to quit.");
+        while (menu_ok && !g_quit) {
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            menu_overlay_ex(g_err, 1);
+            eglSwapBuffers(s_display, s_surface);
+            svcSleepThread(16000000ULL);
+        }
+        ok = 0;
+    }
     g_restart_req = 0;
     while (ok && !g_quit) {
         if (g_restart_req) { restart = 1; break; }
@@ -358,6 +465,7 @@ static int run_session(void) {
         if (snap_now) g_menu_req = 0;
         if (menu_open) {
             /* the menu owns the screen: the game is not ticked while it is open */
+            deadline = 0;
             MenuInput in = {g_buttons, g_stick[0], g_stick[1], g_touch, g_touch_x, g_touch_y, NULL};
             int r = menu_frame(&in);
             eglSwapBuffers(s_display, s_surface);
@@ -365,6 +473,9 @@ static int run_session(void) {
             else if (r == MENU_CLOSED) {
                 menu_release_gl();
                 menu_open = 0;
+                clock = (FrameClock){0};    /* exclude the menu pause from both windows */
+                overlay_window = (FrameMetrics){0};
+                snprintf(overlay_text, sizeof overlay_text, "Measuring frame times...");
                 g_mute = 20;                                  /* the closing press must not reach the game */
                 debug_menu_close(ctx, g);
                 JSValue f = JS_GetPropertyStr(ctx, g, "__menuClosed");
@@ -377,6 +488,7 @@ static int run_session(void) {
         }
         if (g_mute > 0) g_mute--;
         JSValue arg = JS_NewFloat64(ctx, (double)armTicksToNs(a) / 1e6);
+        s_presented = 0;
         g_js_since = armGetSystemTick();
         JSValue r = JS_Call(ctx, tick, JS_UNDEFINED, 1, &arg);
         g_js_since = 0;
@@ -391,50 +503,49 @@ static int run_session(void) {
         JS_FreeValue(ctx, r);
         JSContext *pc;
         while (JS_ExecutePendingJob(rt, &pc) > 0) {}
-        t_js += armGetSystemTick() - a;
+        const u64 game_end = armGetSystemTick();
 
+        cpu_boost_frame((double)(game_end - a) * 1000.0 / frequency);
+        const int show_error = g_err[0] && menu_ok;
+        const int show_loading = first_tick && !s_presented && !snap_now && menu_ok;
+        const int track_overlay = !show_error && !snap_now && menu_overlay_on();
+        first_tick = 0;
+        /* During MV loading and frame skips the new EGL backbuffer has
+         * undefined contents. Keep the previous image on the screen. */
+        if (!s_presented && (snap_now || show_error || show_loading)) clear_backdrop();
         if (snap_now) { menu_snapshot(); debug_menu_open(ctx, g); menu_open = 1; menu_reset_focus(); }
-        u64 js_end = armGetSystemTick();
-        cpu_boost_frame((double)(js_end - a) * 1000.0 / armGetSystemTickFreq());   /* Auto clock: steps on the game's work time */
-        if (g_err[0] && menu_ok) {
-            menu_overlay_ex(g_err, 1);
-            JSValue f = JS_GetPropertyStr(ctx, g, "__overlayDrawn");
-            if (JS_IsFunction(ctx, f)) { JSValue rr = JS_Call(ctx, f, JS_UNDEFINED, 0, NULL); JS_FreeValue(ctx, rr); }
-            JS_FreeValue(ctx, f);
-        } else if (!snap_now && menu_overlay_on()) {
-            overlay_update(&ov, ctx, g, rt);
-            menu_overlay(ov.text);
+        if (show_error || show_loading || (s_presented && track_overlay)) {
+            if (show_error) menu_overlay_ex(g_err, 1);
+            else if (show_loading) menu_overlay_ex("Loading Termina...", 1);
+            else menu_overlay(overlay_text);
             JSValue f = JS_GetPropertyStr(ctx, g, "__overlayDrawn");    /* the overlay changed GL state behind the game's renderer */
             if (JS_IsFunction(ctx, f)) { JSValue rr = JS_Call(ctx, f, JS_UNDEFINED, 0, NULL); JS_FreeValue(ctx, rr); }
             JS_FreeValue(ctx, f);
-        } else ov.t0 = 0;
-        u64 sw0 = armGetSystemTick();
-        eglSwapBuffers(s_display, s_surface);
-        u64 sw1 = armGetSystemTick();
-        t_swap += sw1 - sw0;
-        ov.frames++;
-        ov.js += js_end - a;
-        ov.swap += sw1 - sw0;
-        if (ov.prev_end && sw1 - ov.prev_end > ov.worst) ov.worst = sw1 - ov.prev_end;
-        ov.prev_end = sw1;
-        /* A swap with nothing new drawn returns at once (MV skips frames), which would spin the loop at
-         * 120 ticks/s. The game logic is a fixed 60 Hz, so never tick faster than that. */
-        u64 spent = armGetSystemTick() - a, budget = armGetSystemTickFreq() / 60;
-        if (spent < budget) svcSleepThread(armTicksToNs(budget - spent));
-        if (++frames % 300 == 0) {
-            double secs = (double)(armGetSystemTick() - t0) / armGetSystemTickFreq();
-            JsGlStats gs;
-            js_gl_stats(&gs, 1);
-            double ms = 1000.0 / armGetSystemTickFreq() / 300;           /* ticks -> ms per frame over the 300-frame window */
-            say("[host] %llu frames, %.1f fps, JS+GL %.2f ms/frame (swap wait %.2f; GL: upload %.2f [%.1f/frame, %.2f MB/frame], draw %.2f [%.0f/frame], buffer %.2f), audio played %.1f s\n",
-                (unsigned long long)frames, frames / secs, (double)t_js * ms, (double)t_swap * ms, (double)gs.upload_ticks * ms,
-                gs.upload_n / 300.0, gs.upload_bytes / 300.0 / 1048576.0, (double)gs.draw_ticks * ms, gs.draw_n / 300.0,
-                (double)gs.buffer_ticks * ms, audio_out_played() / 48000.0);
-#ifdef FH_V8
-            say("[host] v8: %s\n", JS_V8Stats(rt));
-#endif
-            t_js = 0; t_swap = 0; t0 = armGetSystemTick(); frames = 0;
         }
+        int submit = s_presented || show_error || show_loading;
+        /* Dispatch GPU work first. Pace the actual buffer submissions instead
+         * of starting each tick at a fixed time and swapping as soon as the
+         * variable-length JS tick finishes. The wait counts toward elapsed
+         * time and draw gaps, but is neither JS nor eglSwapBuffers work. */
+        if (submit) glFlush();
+        uint64_t delay = frame_delay(&deadline, a, armGetSystemTick(), frequency);
+        if (delay) svcSleepThread(armTicksToNs(delay));
+        u64 sw0 = armGetSystemTick();
+        int swapped = submit && eglSwapBuffers(s_display, s_surface);
+        u64 sw1 = submit ? armGetSystemTick() : sw0;
+        FrameSample sample = frame_sample(&clock, a, game_end, sw0, sw1, swapped && s_presented);
+        const int update_log = frame_record(&log_window, sample, frequency * FRAME_LOG_SECONDS);
+        const int update_overlay = track_overlay && frame_record(&overlay_window, sample, frequency);
+        if (update_overlay || update_log) {
+            scene_label(scene, sizeof scene, ctx, g);
+            if (update_overlay) overlay_update(overlay_text, sizeof overlay_text,
+                                               frame_report(&overlay_window, frequency), scene, rt);
+            if (update_log) log_metrics(frame_report(&log_window, frequency), scene, rt, frequency);
+        }
+    }
+    if (log_window.loops) {
+        scene_label(scene, sizeof scene, ctx, g);
+        log_metrics(frame_report(&log_window, frequency), scene, rt, frequency);
     }
 
     say("session end: audio\n");
@@ -455,45 +566,56 @@ static int run_session(void) {
 static void worker(void *arg) {
     (void)arg;
     if (!egl_start()) { g_quit = 1; return; }
-#ifdef FH_V8
-    if (applet_mode()) { applet_screen(); egl_stop(); g_quit = 1; return; }
-#endif
+    if (applet_mode()) {
+        startup_message("Termina needs full memory mode.\nClose Album. Hold R while opening a game, then launch F2H2-nx from the homebrew menu.");
+        egl_stop(); g_quit = 1; return;
+    }
+    static const char *files[] = {
+        "js/main.js", "js/plugins.js", "data/System.json", "data/MapInfos.json",
+        "fonts/Cardo-Regular.ttf", "img/system/Window.png", "js/plugins/UltraMode7.js"
+    };
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        char path[256];
+        snprintf(path, sizeof path, BASE "/www/%s", files[i]);
+        struct stat st;
+        if (stat(path, &st) || st.st_size == 0) {
+            char msg[512];
+            snprintf(msg, sizeof msg, "Missing or empty file\n%s\n\nCopy the complete TERMINA/www folder from your Windows game into\n" BASE "/.", path);
+            startup_message(msg);
+            egl_stop(); g_quit = 1; return;
+        }
+    }
     while (!g_quit && run_session()) say("restarting the game with the new mod set\n");
     egl_stop();
     g_quit = 1;
 }
 
 int main(int argc, char **argv) {
-    /* Installed as an NSP (tools/nsp/mknsp.py --nro: nroloader under the title id below), libnx must end the process the way a
-       kernel-started NSO does, with ISelfController::Exit (exit mode 1), or HOME says "The software was closed because an error
-       occurred" on every quit. Run from hbmenu the NRO must still return to its loader, so only under the title id. */
-    int as_title = 0;
-    {
-        extern u32 __nx_applet_exit_mode;
-        u64 pid = 0;
-        if (R_SUCCEEDED(svcGetInfo(&pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) && pid == 0x01005CB000020000ULL) {
-            __nx_applet_exit_mode = 1;
-            as_title = 1;
-        }
-    }
-    g_log = fopen(BASE "/log.txt", "w");
-    say("fh-nx host\n");
-    snprintf(g_nro, sizeof g_nro, "%s", argc > 0 && argv[0] ? argv[0] : BASE "/../fh-nx.nro");
+    mkdir(BASE, 0777);
+    g_log = fopen(SESSION_LOG, "w");
+#ifdef FH_V8
+    say("F2H2-nx " F2H2_VERSION " | V8 | " BASE "\n");
+#else
+    say("F2H2-nx " F2H2_VERSION " | QuickJS | " BASE "\n");
+#endif
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
     hidInitializeTouchScreen();
-    cpu_boost_init(cpu_boost_read_setting(BASE "/settings.ini"));   /* before loading: boot and map loads gain too */
+    cpu_boost_init(cpu_boost_read_setting(BASE "/settings.ini"));
     u64 minus_since = 0;
-    u64 stuck_seen = 0;                                                  /* watchdog: the JS frame it already reported */
+    u64 stuck_seen = 0, stuck_long = 0;
 
     Thread th;
     if (R_FAILED(threadCreate(&th, worker, NULL, NULL, 16u << 20, 0x2C, -2))) {
         say("threadCreate failed\n");
+        cpu_boost_exit();
+        if (g_log) fclose(g_log);
         return 1;
     }
     threadStart(&th);
     while (appletMainLoop() && !g_quit) {
+        flush_metrics();
         padUpdate(&pad);
         u64 held = padGetButtons(&pad);
         g_buttons = held;
@@ -508,11 +630,8 @@ int main(int argc, char **argv) {
             else if (now - minus_since > 2 * armGetSystemTickFreq()) { g_menu_req = 1; minus_since = 0; }
         } else minus_since = 0;
         if (g_err[0] && (padGetButtonsDown(&pad) & HidNpadButton_Plus)) g_quit = 1;   /* the error box: + quits */
-#ifdef FH_DEV_QUIT
-        if (padGetButtonsDown(&pad) & HidNpadButton_Plus) g_quit = 1;       /* dev builds only: + quits (tools/dev_*.sh rely on it) */
-#endif
-        /* watchdog: one frame of game JS running for 10 s is an endless loop. V8 logs the JS stack and stops that script, so the
-         * game goes on; 20 s means it is stuck in native code (logged, nothing more can be done from here). */
+        /* Each threshold fires at most once per tick, including when a native call
+         * has not returned yet and V8 cannot process the interrupt. */
         u64 js0 = g_js_since;
         if (js0 && js0 != stuck_seen) {
             u64 el = armGetSystemTick() - js0, f = armGetSystemTickFreq();
@@ -525,9 +644,9 @@ int main(int argc, char **argv) {
 #endif
                 stuck_seen = js0;
             }
-        } else if (js0 && js0 == stuck_seen && armGetSystemTick() - js0 > 20 * armGetSystemTickFreq()) {
-            say("watchdog: still stuck after 20 s (native code, not JS)\n");
-            stuck_seen = ~0ULL;
+        } else if (js0 && js0 != stuck_long && armGetSystemTick() - js0 > 20 * armGetSystemTickFreq()) {
+            say("watchdog: the same frame has been running for over 20 s\n");
+            stuck_long = js0;
         }
         svcSleepThread(4000000ULL);
     }
@@ -536,8 +655,8 @@ int main(int argc, char **argv) {
      * thread blocked here stops servicing the applet, and the console then ignores HOME until it is power-cycled. */
     if (R_FAILED(waitSingleHandle(th.handle, 8000000000ULL))) say("exit: game thread did not end within 8 s, leaving without it\n");
     else threadClose(&th);
+    flush_metrics();
     cpu_boost_exit();
     if (g_log) fclose(g_log);
-    if (as_title) fsdevCommitDevice("sdmc");   /* libnx's Exit path never returns to the loader, which would commit the virtual SD */
     return 0;
 }

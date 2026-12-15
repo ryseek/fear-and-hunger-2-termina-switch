@@ -13,6 +13,11 @@
 #define LARGE 0xffffffffu
 #define CHUNK (1u << 20)
 
+/* Only the game thread owns this allocator. Tracking bytes here avoids
+ * walking the entire live object graph every second for the FPS overlay. */
+static size_t live_bytes;
+size_t js_fast_live_bytes(void) { return live_bytes; }
+
 static void *g_free[NCLASS];
 static char *g_bump, *g_bump_end;
 
@@ -41,11 +46,17 @@ static void *alloc_small(unsigned cls) {
 static void *fast_malloc(void *opaque, size_t size) {
     (void)opaque;
     if (size == 0) size = 1;
-    if (size <= MAX_SMALL) return alloc_small((unsigned)((size + HDR + 15) / 16 - 1));
+    if (size <= MAX_SMALL) {
+        unsigned cls = (unsigned)((size + HDR + 15) / 16 - 1);
+        void *block = alloc_small(cls);
+        if (block) live_bytes += class_payload(cls);
+        return block;
+    }
     if (size > 0xfffffff0u) return NULL;
     char *p = malloc(size + HDR);
     if (!p) return NULL;
     *(uint64_t *)p = (uint64_t)LARGE | ((uint64_t)size << 32);
+    live_bytes += size;
     return p + HDR;
 }
 
@@ -54,6 +65,7 @@ static void fast_free(void *opaque, void *ptr) {
     if (!ptr) return;
     uint64_t h = *header(ptr);
     unsigned cls = (uint32_t)h;
+    live_bytes -= cls == LARGE ? (size_t)(h >> 32) : class_payload(cls);
     if (cls == LARGE) { free((char *)ptr - HDR); return; }
     *(void **)ptr = g_free[cls];
     g_free[cls] = ptr;
@@ -99,6 +111,7 @@ static void *fast_realloc(void *opaque, void *ptr, size_t size) {
     char *p = realloc((char *)ptr - HDR, size + HDR);
     if (!p) return NULL;
     *(uint64_t *)p = (uint64_t)LARGE | ((uint64_t)size << 32);
+    live_bytes = live_bytes - usable + size;
     return p + HDR;
 }
 

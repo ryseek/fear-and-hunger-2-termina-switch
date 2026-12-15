@@ -47,7 +47,8 @@ std::optional<std::string> Vfs::normalize(const std::string& logical) {
     return out;
 }
 
-std::optional<Vfs::Resolved> Vfs::resolve(const std::string& logical) const {
+std::optional<Vfs::Resolved> Vfs::resolveFrom(const std::string& logical, size_t first) const {
+    if (layers_.size() <= first) return std::nullopt;
     auto norm = normalize(logical);
     if (!norm) return std::nullopt;
 
@@ -60,7 +61,7 @@ std::optional<Vfs::Resolved> Vfs::resolve(const std::string& logical) const {
     }
     const char* enc = encryptedExt(ext);
 
-    for (size_t i = layers_.size(); i-- > 0;) {
+    for (size_t i = layers_.size(); i-- > first;) {
         std::string plain = layers_[i] + "/" + *norm;
         if (isFile(plain)) return Resolved{plain, i, false};
         if (enc) {

@@ -1,5 +1,6 @@
 // QuickJS-ng API subset on V8 (switch-v8 15.0.243): see quickjs.h for the ownership rules.
 #include "quickjs.h"
+#include "../src/termina.h"
 
 #include <alloca.h>
 #include <stdarg.h>
@@ -76,10 +77,48 @@ struct JSContext {
 };
 static JSContext* g_ctx;
 
+
 // ---- GC accounting -----------------------------------------------------------------------------------------------
 static unsigned g_gc_n[2];
 static double g_gc_ms[2], g_gc_t0, g_gc_worst;
 static int64_t g_ext_bytes;
+// Surface finalizers can run inside a first-pass weak callback. V8 allows
+// Reset() there but no other V8 API calls, including memory accounting.
+static std::atomic<int64_t> g_pending_ext{0};
+extern "C" void JS_V8ExternalMemory(JSContext*, int64_t delta) {
+  g_pending_ext.fetch_add(delta, std::memory_order_relaxed);
+}
+
+// A backing store can die on a V8 worker, or outlive the context. Reuse
+// its existing record as a queue node so that even the non-atomic canvas
+// refcounts are touched only on the game thread. Never retain a JSRuntime.
+struct ExtBuf {
+  JSReallocArrayBufferDataFunc* f;
+  void* opaque;
+  void* data;
+  ExtBuf* next;
+};
+static std::atomic<ExtBuf*> g_released{nullptr};
+static void ext_deleter(void* data, size_t, void* p) {
+  auto* e = static_cast<ExtBuf*>(p);
+  e->data = data;
+  e->next = g_released.load(std::memory_order_relaxed);
+  while (!g_released.compare_exchange_weak(e->next, e, std::memory_order_release, std::memory_order_relaxed)) {}
+}
+static void flush_external(JSRuntime* rt) {
+  ExtBuf* e = g_released.exchange(nullptr, std::memory_order_acquire);
+  while (e) {
+    ExtBuf* next = e->next;
+    if (e->f) e->f(rt, e->opaque, e->data, 0);
+    delete e;
+    e = next;
+  }
+  int64_t delta = g_pending_ext.exchange(0, std::memory_order_relaxed);
+  if (delta) {
+    g_ext_bytes += delta;
+    rt->iso->AdjustAmountOfExternalAllocatedMemory(delta);
+  }
+}
 static uint64_t g_nat_ticks, g_nat_calls, g_ta_calls, g_ta_materialized;   // time spent inside native callbacks (outermost only)
 static const char* g_gc_reason = "";
 static double now_ms() { return armTicksToNs(armGetSystemTick()) / 1e6; }
@@ -236,9 +275,9 @@ static void on_oom(const char* where, const v8::OOMDetails& d) {
 static void v8_global_init() {
   if (g_v8_up) return;
   g_v8_up = true;
-  // As build/v8spike/v8-bench (the configuration measured on the device), plus anything in sdmc:/switch/fh-nx/v8flags.txt.
+  // As build/v8spike/v8-bench (the configuration measured on the device), plus anything in the optional local v8flags.txt.
   std::string extra;
-  if (FILE* f = fopen("sdmc:/switch/fh-nx/v8flags.txt", "rb")) {
+  if (FILE* f = fopen(F2H2_BASE "/v8flags.txt", "rb")) {
     char line[512];
     while (fgets(line, sizeof line, f)) {
       line[strcspn(line, "\r\n")] = 0;
@@ -255,13 +294,11 @@ static void v8_global_init() {
     return t;
   };
   bool pool = take("--no-hz-pool").empty();
-  std::string th = take("--hz-threads=");
-  int threads = th.empty() ? 0 : atoi(th.c_str() + 13);
-  // threads 0: everything on the game thread (switch-v8's proven setup). threads N: N worker threads for GC marking and
-  // sweeping and for optimizing compiles (upstream's worker crash was at platform teardown, which fh-nx never does).
-  g_flags = threads > 0 ? "--expose-gc --max-old-space-size=512 --no-compact-code-space"
-                        : "--single-threaded --single-threaded-gc --no-concurrent-recompilation --predictable "
-                          "--expose-gc --max-old-space-size=512 --no-compact-code-space";
+  // The pinned package faults inside absl::CondVar::WaitCommon as soon as
+  // a background worker waits on HOS 22.1.0. Ignore old worker overrides.
+  if (!take("--hz-threads=").empty()) fh_log("Ignoring unsupported V8 worker override\n");
+  g_flags = "--single-threaded --single-threaded-gc --no-concurrent-recompilation --predictable "
+            "--expose-gc --max-old-space-size=512 --no-compact-code-space --maglev-as-top-tier";
   g_flags += extra;
   // the JIT needs application mode (title override / a forwarder): an applet launch (album) has no JIT memory
   AppletType at = appletGetAppletType();
@@ -270,11 +307,7 @@ static void v8_global_init() {
     fh_log("V8: applet mode (type %d): JIT off. Launch through a game (hold R) for full speed.\n", (int)at);
   }
   v8::V8::SetFlagsFromString(g_flags.c_str());
-  if (threads > 0)
-    g_platform = v8::platform::NewDefaultPlatform(threads, v8::platform::IdleTaskSupport::kDisabled,
-                                                  v8::platform::InProcessStackDumping::kDisabled);
-  else
-    g_platform = v8::platform::NewSingleThreadedDefaultPlatform();
+  g_platform = v8::platform::NewSingleThreadedDefaultPlatform();
   // V8's data pages from a reusing pool: the backend never reuses freed pages (see docs/engine-alternatives.md)
   size_t arena = horizon_mman_data_arena_size();
   if (pool && arena >= (384u << 20)) {
@@ -284,7 +317,7 @@ static void v8_global_init() {
     else { delete g_pool; g_pool = nullptr; }
   }
   fh_log("V8 %s: data arena %zu MB, page pool %s, %d worker threads, flags: %s\n", v8::V8::GetVersion(), arena >> 20,
-         g_pool ? "on" : "off", threads, g_flags.c_str());
+         g_pool ? "on" : "off", 0, g_flags.c_str());
   v8::V8::InitializePlatform(g_wrap ? (v8::Platform*)g_wrap.get() : g_platform.get());
   v8::V8::Initialize();
   atexit(horizon_mman_teardown);   // releases the backend's arena mappings before libnx hands the process back
@@ -339,7 +372,7 @@ extern "C" void JS_FreeRuntime(JSRuntime* rt) {
     for (ClassRec& c : rt->classes) { c.proto.Reset(); c.ctor.Reset(); }
   }
   // the isolate stays (see JS_NewRuntime2); the old context's objects are garbage now: collect them before the next start
-  rt->iso->RequestGarbageCollectionForTesting(v8::Isolate::kFullGarbageCollection);
+  JS_RunGC(rt);
   delete rt;   // FnRecs stay: functions of the old context may still sit in the heap until a GC (a few KB per start)
 }
 extern "C" JSContext* JS_NewContext(JSRuntime* rt) {
@@ -367,7 +400,9 @@ extern "C" void JS_FreeContext(JSContext* ctx) {
 }
 extern "C" JSRuntime* JS_GetRuntime(JSContext* ctx) { return ctx->rt; }
 extern "C" void JS_RunGC(JSRuntime* rt) {   // one full collection (needs --expose-gc; LowMemoryNotification runs up to 7)
+  flush_external(rt);
   rt->iso->RequestGarbageCollectionForTesting(v8::Isolate::kFullGarbageCollection);
+  flush_external(rt);
 }
 extern "C" void JS_ComputeMemoryUsage(JSRuntime* rt, JSMemoryUsage* s) {
   v8::HeapStatistics hs;
@@ -384,13 +419,8 @@ extern "C" int JS_ExecutePendingJob(JSRuntime* rt, JSContext** pctx) {
   // effects the table was full and every new one stayed silent (issue #6).
   while (v8::platform::PumpMessageLoop(g_platform.get(), rt->iso, v8::platform::MessageLoopBehavior::kDoNotWait)) {}
   rt->iso->PerformMicrotaskCheckpoint();
+  flush_external(rt);
   return 0;
-}
-extern "C" void JS_V8ExternalMemory(JSContext* ctx, int64_t delta) {
-  if (!ctx) ctx = g_ctx;
-  g_ext_bytes += delta;
-  if (!ctx) return;
-  ctx->iso->AdjustAmountOfExternalAllocatedMemory(delta);
 }
 extern "C" const char* JS_V8Stats(JSRuntime* rt) {
   static char b[768];
@@ -401,6 +431,8 @@ extern "C" const char* JS_V8Stats(JSRuntime* rt) {
            g_gc_ms[0], g_gc_n[1], g_gc_ms[1], g_gc_worst, g_gc_reason, armTicksToNs(g_nat_ticks) / 1e6,
            (unsigned long long)g_nat_calls, (unsigned long long)g_ta_calls, (unsigned long long)g_ta_materialized);
   g_nat_ticks = g_nat_calls = g_ta_calls = g_ta_materialized = 0;
+  size_t used = strlen(b);
+  snprintf(b + used, sizeof b - used, " | V8 external %.0f MB", hs.external_memory() / 1048576.0);
   // the five native functions that took the most time since the last report
   std::vector<FnRec*> v(rt->fns.begin(), rt->fns.end());
   std::partial_sort(v.begin(), v.begin() + std::min<size_t>(5, v.size()), v.end(),
@@ -765,20 +797,10 @@ extern "C" JSValue JS_NewArrayBufferCopy(JSContext* ctx, const uint8_t* buf, siz
   if (buf && len) memcpy(ab->Data(), buf, len);
   return out(ctx, v8::Local<v8::Value>(ab));
 }
-struct ExtBuf {
-  JSRuntime* rt;
-  JSReallocArrayBufferDataFunc* f;
-  void* opaque;
-};
-static void ext_deleter(void* data, size_t, void* p) {
-  ExtBuf* e = (ExtBuf*)p;
-  if (e->f) e->f(e->rt, e->opaque, data, 0);
-  delete e;
-}
 extern "C" JSValue JS_NewArrayBuffer(JSContext* ctx, uint8_t* buf, size_t len, size_t, JSReallocArrayBufferDataFunc* f,
                                      void* opaque, bool) {
   Scope sc(ctx);
-  ExtBuf* e = new ExtBuf{ctx->rt, f, opaque};
+  ExtBuf* e = new ExtBuf{f, opaque, nullptr, nullptr};
   auto bs = v8::ArrayBuffer::NewBackingStore(buf, len, ext_deleter, e);
   return out(ctx, v8::Local<v8::Value>(v8::ArrayBuffer::New(ctx->iso, std::move(bs))));
 }

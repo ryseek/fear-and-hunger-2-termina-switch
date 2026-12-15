@@ -12,6 +12,11 @@
 #include <string.h>
 #include <strings.h>
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && !defined(CANVAS_NO_NEON)
+#include <arm_neon.h>
+#define CANVAS_NEON 1
+#endif
+
 #include "js_canvas.h"
 
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -556,6 +561,15 @@ static void over_lut_build(OverLut *l, RGBA s, int a) {
     l->ready = 1;
 }
 
+#ifdef CANVAS_NEON
+/* On little-endian ARM, alpha occupies the high byte of every RGBA word.
+ * The minimum tests all four pixels. With an opaque destination, lighter
+ * is exactly a saturating byte add of premultiplied RGB and zero alpha. */
+static inline int opaque_quad(uint8x16_t pixels) {
+    return vminvq_u32(vreinterpretq_u32_u8(pixels)) >= 0xff000000u;
+}
+#endif
+
 /* a: source alpha after globalAlpha (0..255). lut: optional, built once per rectangle. */
 static void span_solid(Ctx *c, int y, int x0, int x1, RGBA s, int a, OverLut *lut) {
     int n = x1 - x0, comp = c->st.comp;
@@ -581,6 +595,16 @@ static void span_solid(Ctx *c, int y, int x0, int x1, RGBA s, int a, OverLut *lu
         }
         if (comp == LIGHTER && a > 0) {
             int ar = mul255(s.r, a), ag = mul255(s.g, a), ab = mul255(s.b, a);
+#ifdef CANVAS_NEON
+            uint8x16_t inc = vreinterpretq_u8_u32(vdupq_n_u32(ar | (ag << 8) | (ab << 16)));
+            while (n >= 4) {
+                uint8x16_t pixels = vld1q_u8(row);
+                if (!opaque_quad(pixels)) break;
+                vst1q_u8(row, vqaddq_u8(pixels, inc));
+                n -= 4;
+                row += 16;
+            }
+#endif
             for (int i = 0; i < n; i++, row += 4) {
                 if (row[3] == 255) {
                     int v;
@@ -597,6 +621,7 @@ static void span_solid(Ctx *c, int y, int x0, int x1, RGBA s, int a, OverLut *lu
 }
 
 static void rect_gradient(Ctx *c, int ix0, int iy0, int ix1, int iy1, const Paint *p) {
+    if (ix1 <= ix0 || iy1 <= iy0) return;
     Gradient *g = p->g;
     if (!g->lut_ok) grad_build(g);
     PaintRow pr;
@@ -614,13 +639,11 @@ static void rect_gradient(Ctx *c, int ix0, int iy0, int ix1, int iy1, const Pain
     /* The additive light (TerraxLighting's workhorse) gets its own loop: distance -> table index in a tight
      * float pass the compiler can vectorise, then one table lookup and a saturating add per pixel. */
     int light_fast = concentric && comp == LIGHTER && !c->st.clip && inv[1] == 0 && inv[2] == 0;
-    uint8_t addt[3][256];
+    uint32_t packed[256];
     if (light_fast)
         for (int k = 0; k < 256; k++) {
             int a = mul255(g->lut[k].a, ga);
-            addt[0][k] = (uint8_t)mul255(g->lut[k].r, a);
-            addt[1][k] = (uint8_t)mul255(g->lut[k].g, a);
-            addt[2][k] = (uint8_t)mul255(g->lut[k].b, a);
+            packed[k] = mul255(g->lut[k].r, a) | (mul255(g->lut[k].g, a) << 8) | (mul255(g->lut[k].b, a) << 16);
         }
     static uint8_t idxbuf[16384];
     int disc_only = concentric && inv[1] == 0 && inv[2] == 0 && inv[0] != 0 &&
@@ -653,9 +676,18 @@ static void rect_gradient(Ctx *c, int ix0, int iy0, int ix1, int iy1, const Pain
                 t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
                 idxbuf[i] = (uint8_t)(int)(t * 255.0f + 0.5f);
             }
-            for (int i = 0; i < n; i++, row += 4) {                 /* pass 2: lookup + saturating add */
+            int i = 0;                                              /* pass 2: lookup + saturating add */
+#ifdef CANVAS_NEON
+            for (; i + 4 <= n; i += 4, row += 16) {
+                uint8x16_t pixels = vld1q_u8(row);
+                if (!opaque_quad(pixels)) break;
+                uint32x4_t add = {packed[idxbuf[i]], packed[idxbuf[i+1]], packed[idxbuf[i+2]], packed[idxbuf[i+3]]};
+                vst1q_u8(row, vqaddq_u8(pixels, vreinterpretq_u8_u32(add)));
+            }
+#endif
+            for (; i < n; i++, row += 4) {
                 int k = idxbuf[i];
-                int ar = addt[0][k], ag = addt[1][k], ab = addt[2][k];
+                int ar = packed[k] & 255, ag = (packed[k] >> 8) & 255, ab = packed[k] >> 16;
                 if (!(ar | ag | ab)) continue;
                 if (row[3] == 255) {
                     int v;
@@ -1322,6 +1354,13 @@ static void sample_bilinear(const Surface *src, int sx0, int sy0, int sw, int sh
     out->a = (uint8_t)((pa + 32768) >> 16);
 }
 
+const uint8_t *js_canvas_upload_pixels(JSValueConst surface, int width, int height) {
+    Surface *s = JS_IsObject(surface) ? JS_GetOpaque(surface, surface_class) : NULL;
+    if (!s || !s->b || width <= 0 || height <= 0 || s->w != width || s->h != height) return NULL;
+    if (s->b->bytes < (uint64_t)width * height * 4) return NULL;
+    return s->b->px;
+}
+
 static Surface *source_surface(JSContext *ctx, JSValueConst v) {
     if (!JS_IsObject(v)) return NULL;
     JSValue sv = JS_GetPropertyStr(ctx, v, "_s");
@@ -1555,9 +1594,12 @@ static JSValue c2d_adjustTone(JSContext *ctx, JSValueConst self, int argc, JSVal
     int dr = (int)argd(ctx, argv, 0), dg = (int)argd(ctx, argv, 1), db = (int)argd(ctx, argv, 2);
     uint8_t *p = c->s->b->px;
     size_t n = (size_t)c->s->w * c->s->h;
-    if (dr < -255) dr = -255; if (dr > 255) dr = 255;
-    if (dg < -255) dg = -255; if (dg > 255) dg = 255;
-    if (db < -255) db = -255; if (db > 255) db = 255;
+    if (dr < -255) dr = -255;
+    if (dr > 255) dr = 255;
+    if (dg < -255) dg = -255;
+    if (dg > 255) dg = 255;
+    if (db < -255) db = -255;
+    if (db > 255) db = 255;
     for (size_t i = 0; i < n; i++, p += 4) {
         int v;
         v = p[0] + dr; p[0] = v < 0 ? 0 : v > 255 ? 255 : v;

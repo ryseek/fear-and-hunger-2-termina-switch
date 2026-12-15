@@ -12,7 +12,7 @@
 class ModMenuUi {
 public:
     struct Header {
-        std::string title;     // "Fear & Hunger, version 0.1.0"
+        std::string title;     // Termina loader title and version
         std::string status;    // right-aligned: clock / fps, may be empty
     };
 
@@ -35,8 +35,8 @@ public:
     // Put the pad/keyboard focus on the first control again (call when the menu is opened).
     void resetFocus() { focusFirst_ = true; }
 
-    // Where the Apply/Reset buttons were drawn last frame, so tests can click them.
-    struct Rects { ImVec2 apply, reset, master, confirm, cancel; };
+    // Widget positions for the headless click tests.
+    struct Rects { ImVec2 apply, reset, master, confirm, cancel, lastBinding, resetBindings; };
 
     // The "Restart the game?" box after Apply is open: B should cancel it instead of closing the menu.
     bool confirming() const { return confirm_; }
@@ -56,6 +56,7 @@ private:
     size_t selected_ = 0;
     int sort_ = 0;                 // how the mod list is shown; the load order itself never changes with it
     size_t control_ = 0;
+    bool controlsSaveFailed_ = false;
     int tab_ = 0;
     int tabId_ = 0;                // which tab was drawn last (0 mods, 1 controls, 2 plugins, 3 help)
     int tabStep_ = 0;

@@ -108,15 +108,134 @@
   //  - DSE-AudioLagFix streams BGM through HTML5 <audio> elements; the native mixer already streams from
   //    compressed data, so the stock WebAudio path is used instead.
   const DISABLED = ["DSE-AudioLagFix"];
+  // The shipped Termina plugin throws at startup: it evaluates "[object Object]"
+  // before installing any hooks. A desktop script tag tolerates that exception.
+  // Skip just this malformed copy, so replacements from mods can still run.
+  if (g.$plugins.some(p => p.status && p.name === "physical_attack_animation")) {
+    const plugin = nx.readFile(g.__resolvePath("js/plugins/physical_attack_animation.js"));
+    if (plugin && plugin.includes("var phys_weap = eval(String(parameters));") &&
+        plugin.includes("types_weap = parseInt(types_weap);")) DISABLED.push("physical_attack_animation");
+  }
   for (const p of g.$plugins) if (DISABLED.includes(p.name) && p.status) { p.status = false; nx.log("port patch: plugin " + p.name + " disabled"); }
 
-  g.__applyControls();                                // the plugins (AS_InputSettings) set the pad map during main.js; ours wins after it
+  const mvRender = g.Graphics.render;
+  const mvSave = g.DataManager.saveGame;
+  const mvBackup = g.StorageManager.backup;
+  const mvWebSave = g.StorageManager.saveToWebStorage, mvEncode = g.LZString.compressToBase64;
+  // MV's stock error path deletes the live slot even if making its backup
+  // failed. Preserve the compressed bytes from this attempt and never use a
+  // stale backup. Install before Olivia_MetaControls captures the engine's
+  // save routine, so its metadata handling and the plugin serializer still run.
+  {
+    const data = g.DataManager, storage = g.StorageManager;
+    if (String(mvSave).includes("StorageManager.restoreBackup")) {
+      data.saveGame = function (id) {
+        if (storage.backup !== mvBackup || storage.isLocalMode()) return mvSave.call(this,id);
+        const key = storage.webStorageKey(id), index = storage.webStorageKey(0);
+        const ls = g.localStorage, last = this._lastAccessedId;
+        let prior, info;
+        try {
+          prior = ls.getItem(key);
+          info = ls.getItem(index);
+          if (info != null && !Array.isArray(JSON.parse(storage.load(0)))) throw Error("Invalid save index");
+          if (prior != null) ls.setItem(key + "bak", prior);
+        } catch (e) {
+          nx.log("Save preparation failed: " + e);
+          return false;
+        }
+        try {
+          if (this.saveGameWithoutRescue(id)) return true;
+        } catch (e) { nx.log("Save failed: " + e); }
+        this._lastAccessedId = last;
+        for (const [k, old] of [[key, prior], [index, info]]) {
+          try {
+            if (ls.getItem(k) !== old) {
+              if (old == null) ls.removeItem(k);
+              else ls.setItem(k, old);
+            }
+          } catch (e) { nx.log("Save rollback failed, keep the backup: " + e); }
+        }
+        return false;
+      };
+    }
+  }
+
+  g.__applyControls();                                // Apply once before plugins and again after any input overrides.
   const __setup = g.PluginManager.setup;
   g.PluginManager.setup = function () { const r = __setup.apply(this, arguments); g.__applyControls(); return r; };
-  __loadScript("js/main.js");                         // PluginManager.setup($plugins); window.onload = ...
+  // UltraMode7 captures these methods in private closures. Keep the actual
+  // inputs to its wrappers so the flat-map shortcut can reject earlier mods.
+  let preProjection;
+  const loadPlugin = g.PluginManager.loadScript;
+  const observePlugin = g.PluginManager.loadScript = function (name) {
+    if (name === "UltraMode7.js" && g.__resolvePath("js/plugins/" + name) === nx.root + "/js/plugins/" + name) {
+      const cb = g.Game_CharacterBase.prototype;
+      preProjection = [g.Sprite_Character.prototype.updatePosition, cb.screenX, cb.screenY];
+    }
+    return loadPlugin.apply(this, arguments);
+  };
+  try { __loadScript("js/main.js"); }                 // PluginManager.setup($plugins); window.onload = ...
+  finally { if (g.PluginManager.loadScript === observePlugin) g.PluginManager.loadScript = loadPlugin; }
 
-  // ---- Engine port patches for a bytecode interpreter (QuickJS is ~10-30x slower than the browser JIT this
-  // game was built for, and one big map costs ~20 ms per logic update). Each keeps behaviour identical. ----
+  // Only accelerate large MV save payloads. Keep the game's decoder, file
+  // keys, plugin hooks and small configuration writes on the original path.
+  if (nx.compressSave && g.StorageManager.saveToWebStorage === mvWebSave &&
+      g.LZString.compressToBase64 === mvEncode && String(mvWebSave).includes("LZString.compressToBase64")) {
+    g.StorageManager.saveToWebStorage = function (id, json) {
+      if (id > 0 && typeof json === "string" && json.length >= 4096 &&
+          g.LZString.compressToBase64 === mvEncode) {
+        const compressed = nx.compressSave(json);
+        if (compressed) return g.localStorage.setItem(this.webStorageKey(id), compressed);
+      }
+      return mvWebSave.apply(this, arguments);
+    };
+  }
+
+  // The host waits on EGL and presents only frames that reached the screen
+  // renderer. Preserve MV's frame counter even when a draw is skipped. Allow
+  // one recovery tick after consecutive over-budget draws, never a burst of
+  // skipped frames after a single expensive shader compile or transfer.
+  {
+    const draw = g.Graphics.render;
+    if (draw === mvRender && String(draw).includes("Math.floor(elapsed / 15)")) {
+      let overBudget = false;
+      g.Graphics.render = function (stage) {
+        this._rendered = false;
+        if (this._skipCount > 0) this._skipCount--;
+        else if (stage) {
+          const start = nx.now();
+          this._renderer.render(stage);
+          const slow = nx.now() - start > 1000 / 60;
+          this._skipCount = this._maxSkip && slow && overBudget ? 1 : 0;
+          overBudget = slow;
+          this._rendered = true;
+          if (nx.presented) nx.presented();
+        }
+        this.frameCount++;
+      };
+    } else if (nx.presented) {
+      // Preserve replacement renderers from mods.
+      g.Graphics.render = function (stage) {
+        const result = draw.apply(this, arguments);
+        if (stage && this._rendered !== false) nx.presented();
+        return result;
+      };
+    }
+  }
+
+  // MrTS_SimpleSaveLoadMenu calls the previous makeSavefileInfo without
+  // DataManager as its receiver. This drops globalId and MV rejects the save
+  // in Web Storage mode even though writing it to SD succeeded.
+  {
+    const makeInfo = g.DataManager.makeSavefileInfo;
+    g.DataManager.makeSavefileInfo = function () {
+      const info = makeInfo.apply(this, arguments);
+      if (info.globalId == null) info.globalId = this._globalId;
+      return info;
+    };
+  }
+
+  // Engine optimizations from fh-nx, with Termina-specific plugin guards below.
 
   // 0. The port patches below keep bookkeeping on game objects (properties starting with "__": caches, interpreter
   //    read sets, ...). JsonEx would serialise those into saves (it chokes on prototype-less objects and cycles), so
@@ -147,20 +266,41 @@
   g.__watch = [new Map(), new Map()];       // [switches, variables]: id -> Set of cached idle interpreters reading it
   {
     const GM = g.Game_Map.prototype, setup = GM.setup;
-    GM.setup = function () { this.__deps = null; g.__stateVer++; g.__actVer++; return setup.apply(this, arguments); };
+    // Watchers hold references to the previous map's interpreters and event
+    // lists. A map transfer or a loaded save replaces that entire graph.
+    const resetWatchers = () => { for (const map of g.__watch) map.clear(); };
+    const createGameObjects = g.DataManager.createGameObjects;
+    g.DataManager.createGameObjects = function () { resetWatchers(); return createGameObjects.apply(this, arguments); };
+    GM.setup = function () {
+      resetWatchers();
+      this.__deps = null;
+      g.__stateVer++; g.__actVer++;
+      return setup.apply(this, arguments);
+    };
+    // GALV_EventSpawner can remove an event without changing _events.length.
+    // Invalidate both caches on every mutation, including saved spawns.
+    for (const name of ["setupSpawnEvents", "spawnEvent", "unspawnEvent", "clearSpawnedEvents"]) {
+      const mutate = GM[name];
+      if (!mutate) continue;
+      GM[name] = function () {
+        const result = mutate.apply(this, arguments);
+        this.__deps = this.__evSrc = null;
+        return result;
+      };
+    }
     const deps = () => {
       const gm = g.$gameMap;
       if (gm.__deps) return gm.__deps;
       const d = { sw: Object.create(null), va: Object.create(null), ok: false };
       if (g.$dataMap && g.$dataMap.events) {
         const add = (m, id, evId) => { const a = m[id] || (m[id] = []); if (a[a.length - 1] !== evId) a.push(evId); };
-        for (const ev of g.$dataMap.events) {
-          if (!ev) continue;
-          for (const pg of ev.pages) {
+        // Spawned pages live in $dataSpawnMap but refresh by their live map ID.
+        for (const ev of gm.events()) {
+          for (const pg of ev.event().pages) {
             const c = pg.conditions;
-            if (c.switch1Valid) add(d.sw, c.switch1Id, ev.id);
-            if (c.switch2Valid) add(d.sw, c.switch2Id, ev.id);
-            if (c.variableValid) add(d.va, c.variableId, ev.id);
+            if (c.switch1Valid) add(d.sw, c.switch1Id, ev._eventId);
+            if (c.switch2Valid) add(d.sw, c.switch2Id, ev._eventId);
+            if (c.variableValid) add(d.va, c.variableId, ev._eventId);
           }
         }
         for (const ce of g.$dataCommonEvents) if (ce && !d.sw[ce.switchId]) d.sw[ce.switchId] = [];   // trigger switch: common events only
@@ -336,11 +476,22 @@
     const setterHas = (o, k, s) => { const d = Object.getOwnPropertyDescriptor(o, k); return !!d && flat(d.set).indexOf(s) >= 0; };
     const sPos = SC.updatePosition, sX = GCB.screenX, sY = GCB.screenY, sZ = GCB.screenZ, scX = GCB.scrolledX, scY = GCB.scrolledY,
       shY = GCB.shiftY, jH = GCB.jumpHeight, iOC = GCB.isObjectCharacter, aX = GM.adjustX, aY = GM.adjustY, tW = GM.tileWidth, tH = GM.tileHeight;
-    const camOK =   // the stock sources (rpg_sprites.js / rpg_objects.js 1.6.x, pixi.js 4.5.4), whitespace removed
-      flat(update) === "function(){Sprite_Base.prototype.update.call(this);this.updateBitmap();this.updateFrame();this.updatePosition();this.updateAnimation();this.updateBalloon();this.updateOther();}" &&
-      flat(sPos) === "function(){this.x=this._character.screenX();this.y=this._character.screenY();this.z=this._character.screenZ();}" &&
-      flat(sX) === "function(){vartw=$gameMap.tileWidth();returnMath.round(this.scrolledX()*tw+tw/2);}" &&
-      flat(sY) === "function(){varth=$gameMap.tileHeight();returnMath.round(this.scrolledY()*th+th-this.shiftY()-this.jumpHeight());}" &&
+    const stockUpdate = flat(update) === "function(){Sprite_Base.prototype.update.call(this);this.updateBitmap();this.updateFrame();this.updatePosition();this.updateAnimation();this.updateBalloon();this.updateOther();}";
+    const stockPosition = (pos, x, y) =>
+      flat(pos) === "function(){this.x=this._character.screenX();this.y=this._character.screenY();this.z=this._character.screenZ();}" &&
+      flat(x) === "function(){vartw=$gameMap.tileWidth();returnMath.round(this.scrolledX()*tw+tw/2);}" &&
+      flat(y) === "function(){varth=$gameMap.tileHeight();returnMath.round(this.scrolledY()*th+th-this.shiftY()-this.jumpHeight());}";
+    // On flat maps these plugin wrappers call the original methods and
+    // return. Check those exact branches and the methods captured above.
+    const wrapped2D = stockUpdate && flat(sPos).startsWith("function(){UltraMode7_Sprite_Character_prototype_updatePosition.call(this);if(!$gameMap.useUltraMode7){return;}");
+    const evX = g.Game_Event.prototype.scrolledX, evY = g.Game_Event.prototype.scrolledY;
+    const ultraFlat = wrapped2D && !!preProjection && stockPosition(...preProjection) &&
+      flat(sX).startsWith("function(){constx=UltraMode7_Game_CharacterBase_prototype_screenX.call(this);if(!$gameMap.useUltraMode7){returnx;}") &&
+      flat(sY).startsWith("function(){vary=UltraMode7_Game_CharacterBase_prototype_screenY.call(this);if(!$gameMap.useUltraMode7){returny;}") &&
+      flat(evX).startsWith("function(){if(!$gameMap.useUltraMode7||!$gameMap.isLoopHorizontal()){returnGame_Character.prototype.scrolledX.call(this);}") &&
+      flat(evY).startsWith("function(){if(!$gameMap.useUltraMode7||!$gameMap.isLoopVertical()){returnGame_Character.prototype.scrolledY.call(this);}") &&
+      g.Game_Character.prototype.scrolledX === scX && g.Game_Character.prototype.scrolledY === scY;
+    const camOK = stockUpdate && (stockPosition(sPos, sX, sY) || ultraFlat) &&
       flat(sZ) === "function(){returnthis._priorityType*2+1;}" &&
       flat(scX) === "function(){return$gameMap.adjustX(this._realX);}" && flat(scY) === "function(){return$gameMap.adjustY(this._realY);}" &&
       flat(shY) === "function(){returnthis.isObjectCharacter()?0:6;}" && flat(iOC) === "function(){returnthis._isObjectCharacter;}" &&
@@ -351,8 +502,24 @@
       setterHas(DO, "x", "{this.transform.position.x=value;}") && setterHas(DO, "y", "{this.transform.position.y=value;}") &&
       setterHas(OP.prototype, "x", "{if(this._x!==value){this._x=value;this.cb.call(this.scope);}}") &&
       setterHas(OP.prototype, "y", "{if(this._y!==value){this._y=value;this.cb.call(this.scope);}}");
-    if (!camOK) nx.log("patch 3: the Sprite_Character position chain is not stock, camera-only updates off");
-    const charOK = (c) => c.screenX === sX && c.screenY === sY && c.screenZ === sZ && c.scrolledX === scX && c.scrolledY === scY &&
+    const positionOnly = camOK || wrapped2D;
+    if (!positionOnly) nx.log("port patch: custom sprite updates, camera optimization off");
+    // On projected maps the plugin computes the same projection separately
+    // for visibility, x, y and scale. Share just one point within a single
+    // character update, never across characters, camera changes or frames.
+    const mode = g.UltraMode7;
+    let projecting = false, lastPoint, lastX, lastY, lastZ;
+    if (wrapped2D && mode && typeof mode.mapToScreen === "function") {
+      const project = mode.mapToScreen;
+      mode.mapToScreen = function (x, y, z) {
+        if (!projecting) return project.apply(this, arguments);
+        if (lastPoint && lastX === x && lastY === y && lastZ === z) return lastPoint;
+        lastX = x; lastY = y; lastZ = z;
+        return lastPoint = project.apply(this, arguments);
+      };
+    }
+    const charOK = (c) => c.screenX === sX && c.screenY === sY && c.screenZ === sZ &&
+      ((c.scrolledX === scX && c.scrolledY === scY) || (ultraFlat && c.scrolledX === evX && c.scrolledY === evY)) &&
       c.shiftY === shY && c.jumpHeight === jH && c.isObjectCharacter === iOC;
     const spriteOK = (s) => {   // x/y/position reach the ObservablePoint through DisplayObject's own accessors
       for (let p = s; p && p !== DO; p = Object.getPrototypeOf(p)) if (hop.call(p, "x") || hop.call(p, "y") || hop.call(p, "position")) return false;
@@ -362,6 +529,13 @@
     // the Game_Map.adjustX/Y terms that change only with the camera, the map or the screen size
     let kFc = -1, kDx = NaN, kDy = NaN, kMap = null, kGm = null, kOK = false, lh = false, lv = false, thX = 0, thY = 0, dW = 0, dH = 0, gw = 0, gh = 0;
     SC.update = function () {
+      // UltraMode7 projects characters every frame, even when neither their
+      // tile coordinates nor the 2D map scroll position have changed.
+      if (g.$gameMap.useUltraMode7) {
+        projecting = true;
+        try { return update.call(this); }
+        finally { projecting = false; lastPoint = null; }
+      }
       const c = this._character;
       if (this.__off && (Graphics.frameCount & 3) !== 0 && !this.__busy && (!c || (!c._animationId && !c._balloonId))) return;   // (a)
       const gm = g.$gameMap;
@@ -373,12 +547,12 @@
         const dx = gm._displayX, dy = gm._displayY, rx = c._realX, ry = c._realY;
         if (this.__dx === dx && this.__dy === dy && this.__rx === rx && this.__ry === ry) return;                            // (b)
         const k = this.children;
-        if (camOK && this.__dx === this.__dx && this.__dx !== undefined && !this.__busy && !c._animationPlaying && !c._balloonPlaying &&   // (c)
+        if (positionOnly && this.__dx === this.__dx && this.__dx !== undefined && !this.__busy && !c._animationPlaying && !c._balloonPlaying &&   // (c)
             (k.length === 0 || (k.length <= 2 && (k[0] === this._upperBody || k[0] === this._lowerBody) &&
                                 (k.length === 1 || k[1] === this._upperBody || k[1] === this._lowerBody)))) {
           if (kFc !== Graphics.frameCount || kDx !== dx || kDy !== dy || kMap !== g.$dataMap || kGm !== gm) {
             kFc = Graphics.frameCount; kDx = dx; kDy = dy; kMap = g.$dataMap; kGm = gm;
-            kOK = gm.adjustX === aX && gm.adjustY === aY && gm.tileWidth === tW && gm.tileHeight === tH;
+            kOK = camOK && gm.adjustX === aX && gm.adjustY === aY && gm.tileWidth === tW && gm.tileHeight === tH;
             if (kOK) {
               lh = gm.isLoopHorizontal(); lv = gm.isLoopVertical();
               thX = dx - (gm.width() - gm.screenTileX()) / 2; thY = dy - (gm.height() - gm.screenTileY()) / 2;
@@ -548,17 +722,46 @@
   //    has changed since (g.__stateVer), the next run would be the same no-op, so setup+run are skipped. Any
   //    state change, a different page/list, or any impure command (wait, write, script, text, plugin command)
   //    brings the normal path back. Exactly equivalent for lists of conditional branches on switches/variables.
-  //  Conditions on actors, gold and items (the bulk of F&H's common events) read party/actor state, so those
-  //  mutators bump g.__stateVer too; skipped runs are also re-verified every 60 frames as a safety net for any
-  //  plugin path that changes such state without going through them (see TTL renewal below for how).
+  //    Actor, gold and inventory mutators bump __actVer immediately. Recheck
+  //    actor-dependent lists periodically as well, to catch direct field writes.
   {
     const bump = (proto, names) => { for (const n of names) { const f = proto[n]; if (typeof f === "function") proto[n] = function () { g.__actVer++; return f.apply(this, arguments); }; } };
+    // Common event 330 repeatedly forgets skills the actors do not have.
+    // Always run the real handlers, including the passive-state cache reset.
+    // The verified MV handlers can only add or remove a single skill, so
+    // unchanged length means no skill change to wake idle interpreters for.
+    const actor = g.Game_Actor.prototype, aps = g.Yanfly && g.Yanfly.APS;
+    const flat = f => String(f).replace(/\s+/g, "");
+    const learned = actor.isLearnedSkill;
+    const skillBodies = {
+      learnSkill: "function(skillId){if(!this.isLearnedSkill(skillId)){this._skills.push(skillId);this._skills.sort(function(a,b){returna-b;});}}",
+      forgetSkill: "function(skillId){varindex=this._skills.indexOf(skillId);if(index>=0){this._skills.splice(index,1);}}"
+    };
+    for (const n of ["learnSkill", "forgetSkill"]) {
+      const key = "Game_Actor_" + n, fn = actor[n], inner = aps && aps[key];
+      if (!aps || flat(fn) !== "function(skillId){Yanfly.APS." + key + ".call(this,skillId);this._passiveStatesRaw=undefined;}" ||
+          flat(inner) !== skillBodies[n] || flat(learned) !== "function(skillId){returnthis._skills.contains(skillId);}") {
+        bump(actor, [n]);
+        continue;
+      }
+      actor[n] = function () {
+        const skills = this._skills;
+        if (!Array.isArray(skills) || this.isLearnedSkill !== learned || g.Yanfly.APS[key] !== inner) {
+          g.__actVer++;
+          return fn.apply(this, arguments);
+        }
+        const count = skills.length;
+        const result = fn.apply(this, arguments);
+        if (this._skills !== skills || skills.length !== count) g.__actVer++;
+        return result;
+      };
+    }
     bump(g.Game_BattlerBase.prototype, ["refresh", "clearStates", "addNewState", "eraseState"]);
     for (const n of ["setCharacterImage", "setFaceImage", "setBattlerImage"]) {          // image reads (spec kinds 355/322/900) are versioned separately
       const f = g.Game_Actor.prototype[n];
       if (typeof f === "function") g.Game_Actor.prototype[n] = function () { g.__imgVer++; return f.apply(this, arguments); };
     }
-    bump(g.Game_Actor.prototype, ["setName", "changeClass", "learnSkill", "forgetSkill", "changeEquip", "forceChangeEquip", "discardEquip", "initEquips", "clearEquipments", "optimizeEquipments", "setup", "releaseUnequippableItems"]);
+    bump(g.Game_Actor.prototype, ["setName", "changeClass", "changeEquip", "forceChangeEquip", "discardEquip", "initEquips", "clearEquipments", "optimizeEquipments", "setup", "releaseUnequippableItems"]);
     for (const C of [g.Game_Player, g.Game_Follower]) {          // the player's/followers' own sprite images (read by $gamePlayer.refresh checks)
       const si = C.prototype.setImage;
       C.prototype.setImage = function (n, i) { if (this._characterName !== n || this._characterIndex !== i) g.__imgVer++; return si.apply(this, arguments); };
@@ -601,65 +804,26 @@
       }
       return true;
     };
-    // TTL renewal. When a cached run's 60 updates run out it is re-run as the safety net above; the Outfit common
-    // events (~2000 commands each, plus ~1 ms of image requests in their setup) expire together: two 6-12 ms
-    // updates on the PC about once a second. A cached run is a deterministic function of
-    //  (a) the values it read and the final values of the ids it wrote (a re-run writes them again): the record;
-    //  (b) the actor/party state that its conditions on actors, gold, items, weapons and armors (111) read. That
-    //      is not recorded; at the end of every call (one update's worth of commands) that evaluated such a
-    //      condition, a fingerprint of that state is taken. Within a call only the run's own pure commands run, so
-    //      it is the state those conditions saw. If the calls of one run saw different states, it is not renewable.
-    // When (a) and (b) are unchanged at expiry, a re-run would take the same path and end cached with the same
-    // record, so the cache is renewed for another 60 updates instead (the re-run's setup and waits are skipped
-    // too: a list with waits is renewed at its expiry rather than re-cached at the end of its re-run). Anything
-    // else, or a scene change in progress (which defers a re-run), takes the normal re-run.
-    const fpEnd = {};
-    const fpArr = (b, a) => { if (!a) { b.push(-1); return; } b.push(a.length); for (let i = 0; i < a.length; i++) b.push(a[i]); };
-    const fpObj = (b, o) => { for (const k in o) b.push(k, o[k]); b.push(fpEnd); };
-    const fingerprint = (b) => {
-      const P = g.$gameParty, A = g.$gameActors._data;
-      b.length = 0;
-      b.push(P._gold, !!P._inBattle); fpArr(b, P._actors); fpArr(b, P._guestActors);
-      fpObj(b, P._items); fpObj(b, P._weapons); fpObj(b, P._armors);
-      for (let i = 0; i < A.length; i++) {
-        const a = A[i];
-        if (!a) { b.push(null); continue; }
-        b.push(a._name, a._classId, !!a._hidden); fpArr(b, a._skills); fpArr(b, a._states);
-        const e = a._equips; b.push(e.length);
-        for (let j = 0; j < e.length; j++) { const x = e[j]; if (x) b.push(x._dataClass, x._itemId); else b.push(null); }
-      }
-      return b;
-    };
-    const fpEq = (a, b) => {
-      if (a.length !== b.length) return false;
-      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-      return true;
-    };
-    const fpBuf = [];
-    const fpNow = () => {                                             // the current fingerprint, in a reused buffer
-      const d = g.__pdbg, a = d ? nx.now() : 0;
-      fingerprint(fpBuf);
-      if (d) { d.fpN++; d.fpT += nx.now() - a; }
-      return fpBuf;
+    // Termina polls several dozen party conditions in parallel. Copying all
+    // actors, equipment and inventory on each pass accounts for a large part
+    // of a map update. Instead, rerun these lists every 44–60 logic updates,
+    // staggering them by event ID. Non-party checks can renew from their
+    // recorded inputs. Changes to watched state still wake both immediately.
+    const expiry = (it) => {
+      const owner = it.__owner;
+      const offset = it.__actC ? (owner._eventId || owner._commonEventId || 0) % 17 : 0;
+      return g.__upd + 60 - offset;
     };
     const renew = (it) => {
-      const d = g.__pdbg;
-      if (d) d.expire++;
-      if (!it.__rok) return false;
-      if (g.SceneManager.isSceneChanging()) { if (d) d.rScene++; return false; }
-      if (!same(it.__idleRec)) { if (d) d.rRec++; return false; }
-      if (it.__fp && !fpEq(fpNow(), it.__fp)) { if (d) d.rFp++; return false; }
-      it.__idleU = g.__upd;
-      const ow = it.__owner;
-      if (ow) { ow.__sleep = it.__ev; ow.__sleepUntil = g.__upd + 60; ow.__sleepAct = g.__actVer; ow.__sleepImg = it.__img5; }
-      if (d) d.renew++;
+      if (it.__actC || g.SceneManager.isSceneChanging() || !same(it.__idleRec)) return false;
+      it.__owner.__sleepUntil = it.__expires = expiry(it);
       return true;
     };
     // true: this run would be the cached no-op, skip it
     const idle = (it, list) => {
       if (it._list || !list || it.__idleList !== list || it.__idleAct !== g.__actVer) return false;
       if (it.__ev && (it.__dirty || (it.__img5 && it.__img5 !== g.__imgVer))) return false;
-      if (g.__upd - it.__idleU < 60) return it.__ev || same(it.__idleRec);
+      if (g.__upd < it.__expires) return it.__ev || same(it.__idleRec);
       return renew(it);
     };
     const tracked = (it, list, setupFn) => {
@@ -671,18 +835,15 @@
         g.__curIt = it;
         setupFn();
         it.__pure = true; it.__wl = []; it.__waited = false; it.__a0 = g.__actVer; it.__l0 = list; it.__root = null;
-        it.__fp0 = null; it.__fpBad = false;
+        it.__actC = false;  // includes child interpreters and all ticks across waits
       } else { if (g.__pdbg) g.__pdbg.cont++; if (it.__pure) { g.__rec = it.__r0; g.__curIt = it; } }
-      it.__actC = false;
       it.update();
       g.__rec = null; g.__curIt = null;
-      if (it.__actC && it.__pure && it.__l0) {                        // this call evaluated actor/party conditions
-        if (!it.__fp0) it.__fp0 = fpNow().slice();
-        else if (!it.__fpBad && !fpEq(fpNow(), it.__fp0)) it.__fpBad = true;
-      }
       if (it.__l0 && !it.isRunning()) {
-        if (it.__pure && g.__actVer === it.__a0 && (it.__wl.length === 0 || (!it.__waited && netNoop(it.__wl)))) {
-          it.__idleList = it.__l0; it.__idleAct = it.__a0; it.__idleU = g.__upd; it.__idleRec = it.__r0;
+        // Preserve the polling phase of timed events. Skipping even a run
+        // without writes can shift the next position sample by one tick.
+        if (it.__pure && !it.__waited && g.__actVer === it.__a0 && (it.__wl.length === 0 || netNoop(it.__wl))) {
+          it.__idleList = it.__l0; it.__idleAct = it.__a0; it.__expires = expiry(it); it.__idleRec = it.__r0;
           // when every read is a plain switch/variable, value changes mark it dirty (no re-reading each update)
           const r = it.__r0; let ev = true;
           for (let i = 0; i < r.length; i += 3) if (r[i] > 1 && r[i] !== 5) { ev = false; break; }   // image reads are covered by __actVer (setImage hooks)
@@ -705,9 +866,8 @@
             }
           }
           it.__ww = null;
-          it.__rok = !it.__fpBad; it.__fp = it.__fp0;                   // renewable at expiry (see TTL renewal above)
           const ow = it.__owner;
-          if (ow) { ow.__sleep = ev; ow.__sleepUntil = g.__upd + 60; ow.__sleepAct = g.__actVer; ow.__sleepImg = it.__img5; }   // owner is skipped outright until woken
+          if (ow) { ow.__sleep = ev; ow.__sleepUntil = it.__expires; ow.__sleepAct = g.__actVer; ow.__sleepImg = it.__img5; }   // owner is skipped outright until woken
           if (stale) { it.__dirty = true; if (ow) ow.__sleep = false; }
           if (ev) for (let i = 0; i < r.length; i += 3) { if (r[i] > 1) continue; const m = g.__watch[r[i]]; let st = m.get(r[i + 1]); if (!st) m.set(r[i + 1], st = new Set()); st.add(it); }
         } else { it.__idleList = null; if (g.__pdbg) { const k = it.__pure ? (it.__waited ? "endPureWaitWrite" : "endPureWrite") : "endImpure"; g.__pdbg[k] = (g.__pdbg[k] || 0) + 1; } }
@@ -832,7 +992,9 @@
       src = src.replace(/\s+/g, "");                                    // FNV-1a over the code without whitespace
       for (let i = 0; i < src.length; i++) h = Math.imul(h ^ src.charCodeAt(i), 0x01000193);
     }
-    if ((h >>> 0) !== 0x6521c030) nx.log("port patch: tilemap paint cache off (tile painting code is not stock, " + (h >>> 0).toString(16) + ")");
+    // 0xc822b53c is Termina 1.9.1 with the UltraMode7 wrapper. Its flat
+    // map branch delegates to the MV tile painter. Never cache 3D geometry.
+    if ((h >>> 0) !== 0x6521c030 && (h >>> 0) !== 0xc822b53c) nx.log("port patch: tilemap paint cache off (tile painting code is not stock, " + (h >>> 0).toString(16) + ")");
     else {
       const stockPaint = ST._paintAllTiles, refs = NAMES.map((n) => ST[n]), POOL_MAX = 1 << 21;
       const stats = { paints: 0, hit: 0, miss: 0, edge: 0, stock: 0, resets: 0 };   // edge: cells painted by the stock _paintTiles
@@ -854,6 +1016,7 @@
         return true;
       };
       ST._paintAllTiles = function (startX, startY) {
+        if (g.$gameMap && g.$gameMap.useUltraMode7) return stockPaint.call(this, startX, startY);
         const tw = this._tileWidth, th = this._tileHeight, data = this._mapData, W = this._mapWidth, H = this._mapHeight, flags = this.flags;
         const lowerRL = this.lowerLayer && this.lowerLayer.children[0], upperRL = this.upperLayer && this.upperLayer.children[0];
         let same = !!(data && lowerRL && upperRL && W > 0 && H > 0 && (W | 0) === W && (H | 0) === H && W * H <= 262144 &&
@@ -1068,13 +1231,27 @@
     } else nx.log("port patch: window background cache not installed (source differs)");
   }
 
-  // 11b. V8 build: its full garbage collections pause the game for ~170 ms when they come mid-map. A map scene that starts after
-  //      a transfer is still behind the black fade and the old map is garbage by then: collect there, so mid-map ones come
-  //      rarely. (QuickJS frees most memory at once through reference counts and needs none of this.)
-  if (nx.engine === "v8" && nx.gc) {
+  // 11b. PIXI's managed texture list can keep several previous maps alive
+  //      between automatic scans. Run MV's usual idle texture sweep inside
+  //      the transfer fade, before collecting JS objects that own surfaces.
+  {
     const SMp = g.Scene_Map.prototype, start = SMp.start;
     SMp.start = function () {
-      if (this._transfer) nx.log("[gc] map start after transfer: full GC " + nx.gc().toFixed(0) + " ms");
+      if (this._transfer) {
+        // PIXI 4 resets the sprite count after a draw but stale batch slots
+        // can still hold an entire scene via parent links. Only release the
+        // scratch references between batches, leaving bindings untouched.
+        const batch = g.Graphics._renderer?.plugins?.sprite;
+        if (batch?.currentIndex === 0 && Array.isArray(batch.sprites) && Array.isArray(batch.groups)) {
+          batch.sprites.length = 0;
+          for (const group of batch.groups) {
+            if (Array.isArray(group?.textures) && group.textures.length) group.textures.length = 0;
+          }
+        }
+        if (typeof g.Graphics._renderer?.textureGC?.run === "function") g.Graphics.callGC();
+        // Keep full collections inside the map fade. QuickJS uses reference counting.
+        if (nx.engine === "v8" && nx.gc) nx.log("[gc] map start after transfer: full GC " + nx.gc().toFixed(0) + " ms");
+      }
       return start.apply(this, arguments);
     };
   }
@@ -1086,7 +1263,7 @@
     const dbg = () => (g.$gameSystem ? (g.$gameSystem._fhDebug = g.$gameSystem._fhDebug || {}) : {});
     const plugin = (cmd, args) => { try { new g.Game_Interpreter().pluginCommand(cmd, args); } catch (e) { nx.log("[debug] " + cmd + " " + args.join(" ") + ": " + e); } };
     const radius = () => { const v = g.$gameVariables && g.$gameVariables._Terrax_Lighting_Radius; return typeof v === "number" ? v : 300; };
-    const lit = () => !g.$gameVariables || !g.$gameVariables.valueScriptActive || g.$gameVariables.valueScriptActive();
+    const lit = () => !g.$gameVariables || !g.$gameVariables.GetScriptActive || g.$gameVariables.GetScriptActive();
     const clean = (t) => String(t || "").replace(/[\r\n]+/g, " ").trim();
 
     const GP = g.Game_Player.prototype, through = GP.isDebugThrough, speed = GP.realMoveSpeed;
@@ -1239,7 +1416,12 @@
     const SM = g.SceneManager, main = SM.updateMain, scene = SM.updateScene, MAX = 2;
     SM.updateMain = function () { this.__n = 0; return main.apply(this, arguments); };
     SM.updateScene = function () {
-      if (++this.__n >= MAX) this._accumulator = this._deltaTime;       // the loop subtracts one step: no debt carried over
+      // TDDP_FluidTimestep subtracts _dt. Retain the fractional part of
+      // a step for frame pacing, dropping only excess whole catch-up ticks.
+      if (++this.__n >= MAX) {
+        const dt = this._dt || this._deltaTime;
+        if (this._accumulator >= dt * 2) this._accumulator = dt + this._accumulator % dt;
+      }
       return scene.apply(this, arguments);
     };
   }
@@ -1273,29 +1455,22 @@
         if (b && b.__scaled) { const sp = this._sprites[this._sprites.length - 1]; if (sp) sp.scale.x = sp.scale.y = b.__scaled; }
       };
       const update = proto.update;
-      // The repaint loops over all ~150 event notes twice per update (split + lowercase each) to find the few
-      // light sources. Once the plugin has seen the map (its map-change block reads every event), they run
-      // over a same-length array holding only the light events, so the other slots cost a null test.
-      const LIGHT = { light: 1, fire: 1, flashlight: 1, daynight: 1 };
-      const lit = (self, upd) => {
-        const dm = g.$dataMap;
-        if (!dm || !dm.events || self.__fm !== dm) { upd.call(self); if (dm && dm.events) self.__fm = dm; return; }
-        let le = dm.__lightEvents;
-        if (!le) {
-          le = dm.__lightEvents = new Array(dm.events.length).fill(null);
-          for (let i = 0; i < le.length; i++) { const e = dm.events[i]; if (e && LIGHT[String(e.note || "").split(" ")[0].toLowerCase()] === 1) le[i] = e; }
-        }
-        const full = dm.events; dm.events = le;
-        try { upd.call(self); } finally { dm.events = full; }
-      };
+      // Termina's TerraxLighting maintains its own list of light sources,
+      // including spawned events. Leave the live event table intact.
       proto.update = function () {
         const over = g.__frameMs / budget();
         const every = over > 2 ? 3 : over > 1 ? 2 : 1;
         this.__skip = ((this.__skip || 0) + 1) % every;
-        if (this.__skip === 0 || !this.__drawn) { this.__drawn = true; lit(this, update); }
+        if (this.__skip === 0 || !this.__drawn) { this.__drawn = true; update.call(this); }
       };
       nx.log("port patch: TerraxLighting load shedding installed");
     };
+  }
+  // Pixi 4 generates one shader branch per texture in a sprite batch. Small
+  // batches trade a few draws for a shorter shader. This leaves tile layers,
+  // filtering, draw order and the game's resolution unchanged.
+  if (g.PIXI.settings) {
+    g.PIXI.settings.SPRITE_MAX_TEXTURES = Math.min(4, g.PIXI.settings.SPRITE_MAX_TEXTURES);
   }
   step("plugins loaded");
   g.window.onload();                                  // SceneManager.run(Scene_Boot)
@@ -1320,7 +1495,7 @@
     return s;
   };
   g.__overlayDrawn = function () { try { g.Graphics._renderer.reset(); } catch (e) {} };
-  g.__menuClosed = function () { try { g.__applyControls(); g.Graphics._renderer.reset(); } catch (e) { nx.log("menuClosed: " + e); } };
+  g.__menuClosed = function () { try { g.__applyControls(); g.Graphics._renderer.reset(); g.SceneManager._currentTime = nx.now(); } catch (e) { nx.log("menuClosed: " + e); } };
   try { __loadScript("js/dev_extra.js"); nx.log("dev_extra.js loaded"); } catch (e) { /* optional device-side probe script */ }
 
   // scene graph dump for debugging what is on screen (depth-limited)
@@ -1340,26 +1515,11 @@
     g.__dump(SceneManager._scene, 3, "");
   };
 
-  // Performance reporter: every 5 s, the average tick cost and logic updates per tick since the last report, with
-  // the current map. Cost per logic update = avg tick / updates per tick. This is what the device runs are read from.
-  {
-    let ticks = 0, tickMs = 0, updates = 0, last = nx.now(), worst = 0;
-    const tick = g.__tick, scene = g.SceneManager.updateScene;
-    g.SceneManager.updateScene = function () { updates++; return scene.apply(this, arguments); };
-    g.__tick = function (t) { const a = nx.now(); tick(t); const d = nx.now() - a; ticks++; tickMs += d; if (d > worst) worst = d; };
-    g.setInterval(() => {
-      if (!ticks) return;
-      const map = g.$gameMap && g.SceneManager._scene && g.SceneManager._scene.constructor.name === "Scene_Map" ? " map " + g.$gameMap.mapId() : "";
-      nx.log("[perf]" + map + " " + ticks + " ticks, avg " + (tickMs / ticks).toFixed(1) + " ms, worst " + worst.toFixed(0) + " ms, " + (updates / ticks).toFixed(2) + " updates/tick => " + (tickMs / Math.max(1, updates)).toFixed(1) + " ms per update");
-      ticks = 0; tickMs = 0; updates = 0; worst = 0;
-    }, 5000);
-  }
-
-  // progress report once a second: which scene, and how long since boot
+  // Only log scene changes. Avoid synchronous SD writes for the scene tree.
   let last = "";
   g.setInterval(() => {
     const sc = g.SceneManager && g.SceneManager._scene;
     const name = sc ? sc.constructor.name : "(none)";
-    if (name !== last) { step("scene -> " + name); last = name; if (name === "Scene_Title") g.setTimeout(g.__dumpScene, 3000); }
+    if (name !== last) { step("scene -> " + name); last = name; }
   }, 250);
 })(globalThis);

@@ -1,4 +1,4 @@
-/* CPU clock boost through clkrst, as many homebrew do: the clock asked for in settings.ini (cpu_mhz=, default 1700) while the
+/* CPU clock boost through clkrst, as many homebrew do: the clock asked for in settings.ini (cpu_mhz=, off by default) while the
  * game has focus, the console's own clock back while it is in the background (HOME menu) and when the app exits. The clock service
  * picks the nearest rate the console offers; a clock manager (Horizon OC / sys-clk profile for this title) still overrides it. */
 #pragma once
@@ -9,7 +9,7 @@ extern "C" {
 
 #define CPU_BOOST_OFF (-2)             /* never touch the clock: no clkrst / clock manager session at all (the menu's "Off") */
 #define CPU_BOOST_AUTO (-1)            /* step the clock up only while the game needs it (cpu_boost_frame) */
-#define CPU_BOOST_DEFAULT_MHZ CPU_BOOST_AUTO
+#define CPU_BOOST_DEFAULT_MHZ CPU_BOOST_OFF
 
 int cpu_boost_read_setting(const char *ini_path);   /* cpu_mhz from the ini, CPU_BOOST_DEFAULT_MHZ when absent; 0 = leave the clock alone */
 void cpu_boost_init(int mhz);                        /* opens the clkrst session, remembers the current clock, applies mhz */

@@ -12,6 +12,7 @@
 #include <GLES2/gl2.h>
 
 #include "js_gl.h"
+#include "js_canvas.h"
 #include <switch.h>
 
 static JsGlStats g_stats;
@@ -468,20 +469,26 @@ UNIFORM_MAT(2) UNIFORM_MAT(3) UNIFORM_MAT(4)
 
 /* ---- textures --------------------------------------------------------------------------------- */
 
-/* An image-like source: any object with width, height and an RGBA8 `_data` ArrayBuffer (our canvas
- * and Image objects). Applies the WebGL flip/premultiply flags into a temporary copy. */
-static const uint8_t *source_pixels(JSContext *ctx, JSValueConst src, int *w, int *h, uint8_t **tmp) {
+/* Pixel stores already count toward V8's external memory. Avoid exposing a
+ * second, persistent ArrayBuffer view of every uploaded native image. */
+static const uint8_t *source_pixels(JSContext *ctx, JSValueConst src, int *w, int *h, uint8_t **tmp, JSValue *owner) {
     *tmp = NULL;
+    *owner = JS_UNDEFINED;
     JSValue wv = JS_GetPropertyStr(ctx, src, "width"), hv = JS_GetPropertyStr(ctx, src, "height");
     JS_ToInt32(ctx, w, wv);
     JS_ToInt32(ctx, h, hv);
     JS_FreeValue(ctx, wv);
     JS_FreeValue(ctx, hv);
-    JSValue dv = JS_GetPropertyStr(ctx, src, "_data");
-    size_t len = 0;
-    const uint8_t *p = view_bytes(ctx, dv, &len);
-    JS_FreeValue(ctx, dv);   /* the buffer stays alive through `src` */
-    if (!p || *w <= 0 || *h <= 0 || len < (size_t)*w * *h * 4) return NULL;
+    if (*w <= 0 || *h <= 0 || (uint64_t)*w * *h > SIZE_MAX / 4) return NULL;
+    *owner = JS_GetPropertyStr(ctx, src, "_s");
+    const uint8_t *p = js_canvas_upload_pixels(*owner, *w, *h);
+    if (!p) {
+        JS_FreeValue(ctx, *owner);
+        *owner = JS_GetPropertyStr(ctx, src, "_data");
+        size_t len = 0;
+        p = view_bytes(ctx, *owner, &len);
+        if (!p || len < (size_t)*w * *h * 4) return NULL;
+    }
     if (!g_flip_y && !g_premultiply) return p;
     if (!g_flip_y) {                              /* premultiplying opaque pixels changes nothing: skip the copy */
         const uint32_t *px = (const uint32_t *)p;
@@ -518,10 +525,14 @@ FN(texImage2D) {
     } else if (argc >= 6) {
         int w = 0, h = 0;
         uint8_t *tmp;
-        const uint8_t *p = source_pixels(ctx, argv[5], &w, &h, &tmp);
+        GLenum target = U(0), format = U(3), type = U(4);
+        GLint level = I(1), internal = I(2);
+        JSValue owner;
+        const uint8_t *p = source_pixels(ctx, argv[5], &w, &h, &tmp, &owner);
         u64 t = TICK();
-        if (p) glTexImage2D(U(0), I(1), I(2), w, h, 0, U(3), U(4), p);
+        if (p) glTexImage2D(target, level, internal, w, h, 0, format, type, p);
         g_stats.upload_ticks += TICK() - t; g_stats.upload_n++; g_stats.upload_bytes += (unsigned long long)w * h * 4;
+        JS_FreeValue(ctx, owner);
         free(tmp);
     }
     return JS_UNDEFINED;
@@ -534,10 +545,14 @@ FN(texSubImage2D) {
     } else if (argc >= 7) {
         int w = 0, h = 0;
         uint8_t *tmp;
-        const uint8_t *p = source_pixels(ctx, argv[6], &w, &h, &tmp);
+        GLenum target = U(0), format = U(4), type = U(5);
+        GLint level = I(1), x = I(2), y = I(3);
+        JSValue owner;
+        const uint8_t *p = source_pixels(ctx, argv[6], &w, &h, &tmp, &owner);
         u64 t = TICK();
-        if (p) glTexSubImage2D(U(0), I(1), I(2), I(3), w, h, U(4), U(5), p);
+        if (p) glTexSubImage2D(target, level, x, y, w, h, format, type, p);
         g_stats.upload_ticks += TICK() - t; g_stats.upload_n++; g_stats.upload_bytes += (unsigned long long)w * h * 4;
+        JS_FreeValue(ctx, owner);
         free(tmp);
     }
     return JS_UNDEFINED;

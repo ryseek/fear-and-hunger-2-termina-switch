@@ -6,14 +6,17 @@
 
 const std::vector<ControlsModel::Action>& ControlsModel::actions() {
     static const std::vector<Action> a = {
-        {"ok", "Confirm", "Confirm, talk, interact.", "A"},
-        {"cancel", "Cancel", "Cancel, back out of a menu.", "B"},
-        {"shift", "Action", "Shoot arrow, En'Garde, lucky coin; dash on the map.", "Y"},
-        {"menu", "Menu", "Open the game menu.", "X"},
-        {"c", "Phase Step", "The Phase Step key (C on a keyboard).", "L"},
-        {"t", "Light torch", "The torch key (T on a keyboard).", "R"},
-        {"pageup", "Speed up animations", "Page Up: faster battle animations; previous page in menus.", "ZL"},
-        {"pagedown", "Speed up text", "Page Down: faster text; next page in menus.", "ZR"},
+        {"ok", "Confirm", "Interact or confirm. Select letters and OK on the name screen.", "A"},
+        {"cancel", "Cancel", "Go back or delete the last letter on the name screen.", "B"},
+        {"shift", "Run / action", "Use the Shift action for the current situation.", "Y"},
+        {"menu", "Menu", "Open the game menu. The + button also opens it.", "X"},
+        // YEP_ButtonCommonEvents reads these lowercase symbols directly in Scene_Map.
+        {"t", "Talk", "Talk to your party (T).", "L"},
+        {"e", "En Garde", "Use En Garde when available (E).", "R"},
+        {"pageup", "Previous page", "Go to the previous menu page or party member (Page Up).", "ZL"},
+        {"pagedown", "Next page / fast text", "Go to the next page or hold to advance text faster (Page Down).", "ZR"},
+        {"m", "Map", "Open the map once acquired (M).", "STICK_L"},
+        {"c", "Wheelchair", "Use the wheelchair action when available (C).", "STICK_R"},
     };
     return a;
 }

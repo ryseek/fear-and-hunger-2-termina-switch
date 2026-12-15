@@ -1,4 +1,6 @@
 #include "nx_common.h"
+#include "save_io.h"
+#include "save_lz.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -39,15 +41,15 @@ void nx_dump_exception(JSContext *ctx) {
 }
 
 static char *read_all(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = save_open_read(path);
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *buf = malloc(n > 0 ? n + 1 : 1);
+    long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    if (n < 0 || fseek(f, 0, SEEK_SET)) { fclose(f); return NULL; }
+    char *buf = malloc((size_t)n + 1);
     if (!buf) { fclose(f); return NULL; }
     size_t got = fread(buf, 1, n, f);
-    fclose(f);
+    int ok = got == (size_t)n && !ferror(f);
+    if (fclose(f) || !ok) { free(buf); return NULL; }
     buf[got] = 0;
     *len = got;
     return buf;
@@ -137,11 +139,29 @@ static void mkdirs(const char *path) {
     MKDIR(tmp);
 }
 
+static JSValue nx_compress_save(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    if (!argc || !JS_IsString(argv[0])) return JS_NULL;
+    size_t len;
+    const char *json = JS_ToCStringLen(ctx, &len, argv[0]);
+    if (!json) return JS_EXCEPTION;
+    char *encoded = save_lz_base64(json, len);
+    JS_FreeCString(ctx, json);
+    if (!encoded) return JS_NULL;
+    JSValue result = JS_NewString(ctx, encoded);
+    free(encoded);
+    return result;
+}
+
 static JSValue nx_write_file(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    if (argc < 2) return JS_NewBool(ctx, 0);
     const char *path = JS_ToCString(ctx, argv[0]);
     if (!path) return JS_EXCEPTION;
     char dir[1024];
-    snprintf(dir, sizeof dir, "%s", path);
+    if (!*path || strlen(path) >= sizeof dir) {
+        JS_FreeCString(ctx, path);
+        return JS_NewBool(ctx, 0);
+    }
+    strcpy(dir, path);
     char *slash = strrchr(dir, '/');
     if (slash) { *slash = 0; mkdirs(dir); }
 
@@ -151,20 +171,15 @@ static JSValue nx_write_file(JSContext *ctx, JSValueConst self, int argc, JSValu
     if (JS_IsString(argv[1])) {
         str = JS_ToCStringLen(ctx, &len, argv[1]);
         data = (const uint8_t *)str;
-    } else {
+    } else if (JS_IsArrayBuffer(argv[1])) {
         data = JS_GetArrayBuffer(ctx, &len, argv[1]);
+        if (!len && !data) data = (const uint8_t *)"";
     }
-    int ok = 0;
-    if (data || len == 0) {
-        char tmp[1100];
-        snprintf(tmp, sizeof tmp, "%s.tmp", path);            /* an interrupted write must not clobber the old file */
-        FILE *f = fopen(tmp, "wb");
-        if (f) {
-            ok = fwrite(data, 1, len, f) == len;
-            ok = (fclose(f) == 0) && ok;
-            if (ok) { remove(path); ok = rename(tmp, path) == 0; }
-            if (!ok) remove(tmp);
-        }
+    int ok = save_replace(path, data, len, logf_str);
+    if (!ok) {
+        char line[1100];
+        snprintf(line, sizeof line, "Could not commit file: %s", path);
+        logf_str(line);
     }
     if (str) JS_FreeCString(ctx, str);
     JS_FreeCString(ctx, path);
@@ -174,7 +189,7 @@ static JSValue nx_write_file(JSContext *ctx, JSValueConst self, int argc, JSValu
 static JSValue nx_remove_file(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
     const char *path = JS_ToCString(ctx, argv[0]);
     if (!path) return JS_EXCEPTION;
-    int ok = remove(path) == 0;
+    int ok = save_remove(path);
     JS_FreeCString(ctx, path);
     return JS_NewBool(ctx, ok);
 }
@@ -303,6 +318,7 @@ void nx_common_init(JSContext *ctx, JSValueConst nx, const char *root, NxLogFn l
     JS_SetPropertyStr(ctx, nx, "readBinary", JS_NewCFunction(ctx, nx_read_binary, "readBinary", 1));
     JS_SetPropertyStr(ctx, nx, "readRange", JS_NewCFunction(ctx, nx_read_range, "readRange", 3));
     JS_SetPropertyStr(ctx, nx, "writeFile", JS_NewCFunction(ctx, nx_write_file, "writeFile", 2));
+    JS_SetPropertyStr(ctx, nx, "compressSave", JS_NewCFunction(ctx, nx_compress_save, "compressSave", 1));
     JS_SetPropertyStr(ctx, nx, "removeFile", JS_NewCFunction(ctx, nx_remove_file, "removeFile", 1));
     JS_SetPropertyStr(ctx, nx, "mkdir", JS_NewCFunction(ctx, nx_mkdir, "mkdir", 1));
     JS_SetPropertyStr(ctx, nx, "loadScript", JS_NewCFunction(ctx, nx_load_script, "loadScript", 1));

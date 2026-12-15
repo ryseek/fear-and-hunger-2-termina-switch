@@ -13,7 +13,12 @@ std::string lowerStr(std::string s) {
 
 const ImVec4 kWarn(1.0f, 0.78f, 0.25f, 1.0f);
 const ImVec4 kDim(0.62f, 0.66f, 0.72f, 1.0f);
-const ImVec4 kGood(0.45f, 0.85f, 0.5f, 1.0f);
+
+std::string buttonName(const std::string& button) {
+    if (button == "STICK_L") return "Left stick click";
+    if (button == "STICK_R") return "Right stick click";
+    return button;
+}
 
 std::string languageName(const std::string& code) {
     if (code == "en") return "English";
@@ -120,7 +125,7 @@ void ModMenuUi::planLine(const ModMenuModel::Plan&) {
         ImGui::TextColored(kDim, "No pending changes");
         return;
     }
-    ImGui::TextColored(kWarn, "Apply restarts the game: unsaved progress is lost.");
+    ImGui::TextColored(kWarn, "Applying mods restarts the game. Save first.");
 }
 
 // Apply restarts the game in a fresh runtime (back to the title), whatever changed, so it asks first. The pad cursor
@@ -135,7 +140,7 @@ bool ModMenuUi::confirmRestart(ImVec2 display) {
     if (ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
                                                 ImGuiWindowFlags_NoSavedSettings)) {
         ImGui::TextColored(kWarn, "Applying these changes restarts the game.");
-        ImGui::TextUnformatted("You go back to the title screen: progress since your last save is lost.");
+        ImGui::TextUnformatted("You will lose progress since your last save.");
         ImGui::Spacing();
         if (ImGui::Button("Restart now")) {
             applied_ = model_.plan();
@@ -157,7 +162,10 @@ bool ModMenuUi::confirmRestart(ImVec2 display) {
 void ModMenuUi::tabMods() {
     const auto& rows = model_.rows();
     if (rows.empty()) {
-        ImGui::TextColored(kDim, "No mods found in sdmc:/switch/fh-nx/mods/");
+        ImGui::TextUnformatted("No mods installed.");
+        ImGui::TextColored(kDim, "sdmc:/switch/F2H2-nx/mods/");
+        ImGui::Spacing();
+        ImGui::TextWrapped("Use L and R to switch tabs. Open Controls to change bindings or System to show frame times.");
         return;
     }
     if (selected_ >= rows.size()) selected_ = rows.size() - 1;
@@ -211,20 +219,19 @@ void ModMenuUi::tabMods() {
 }
 
 void ModMenuUi::tabControls() {
-    ImGui::PushStyleColor(ImGuiCol_Text, kDim);
-    ImGui::TextWrapped("Press A on an action to move it to the next button. Taking a button that is already used swaps the two.");
-    ImGui::PopStyleColor();
+    if (controlsSaveFailed_) ImGui::TextColored(kWarn, "Could not save controls.ini to the SD card.");
+    else ImGui::TextColored(kDim, "A swaps buttons and saves immediately.");
     ImGui::Spacing();
     const auto& acts = ControlsModel::actions();
     for (size_t i = 0; i < acts.size(); i++) {
         ImGui::PushID((int)i);
-        std::string btn = controls_->button(i);
-        std::string text = std::string(acts[i].label) + ":  " + (btn == "STICK_L" ? "L stick click" : btn == "STICK_R" ? "R stick click" : btn);
+        std::string text = std::string(acts[i].label) + "   " + buttonName(controls_->button(i));
         if (i == 0) takeFocus();
         if (ImGui::Button((text + "###bind").c_str(), ImVec2(ImGui::GetContentRegionAvail().x, 0))) {
             controls_->cycle(i, +1);
-            controls_->save();
+            controlsSaveFailed_ = !controls_->save();
         }
+        if (i + 1 == acts.size()) rects_.lastBinding = ImGui::GetItemRectMin();
         if (ImGui::IsItemFocused() || ImGui::IsItemHovered()) control_ = i;
         if (focusFirst_ && i == 0) ImGui::SetItemDefaultFocus();
         ImGui::PopID();
@@ -233,8 +240,9 @@ void ModMenuUi::tabControls() {
     ImGui::BeginDisabled(controls_->isDefault());
     if (ImGui::Button("Reset to defaults")) {
         controls_->resetDefaults();
-        controls_->save();
+        controlsSaveFailed_ = !controls_->save();
     }
+    rects_.resetBindings = ImGui::GetItemRectMin();
     ImGui::EndDisabled();
 }
 
@@ -248,42 +256,8 @@ void ModMenuUi::tabSystem() {
     if (focusFirst_) ImGui::SetItemDefaultFocus();
     ImGui::Spacing();
     ImGui::PushStyleColor(ImGuiCol_Text, kDim);
-    ImGui::TextWrapped("Press A to change. Applied at once and kept for the next start. Auto raises the clock only while the game needs it; "
-                       "a fixed clock gives the same speed all the time. The console's own clock comes back in the HOME menu "
-                       "and when the game exits. A clock manager (Horizon OC / sys-clk profile for this title) overrides this setting. "
-                       "Off leaves the clocks entirely to the console or your clock manager.");
+    ImGui::TextWrapped("Press A to cycle through settings. Clock changes take effect immediately and persist across launches.");
     ImGui::PopStyleColor();
-    ImGui::Spacing();
-    // Widescreen is the PC Widescreen Mod (1280x720 art + its "fullscreen" plugin) installed as a mod: this button switches
-    // that mod on and off like its checkbox in the Mods tab (staged, Apply restarts the game with it).
-    int wide = -1;
-    for (size_t i = 0; i < model_.rows().size() && wide < 0; i++)
-        if (const Mod* m = model_.mod(i))
-            for (const auto& p : m->plugins)
-                if (p.name == "fullscreen") { wide = (int)i; break; }
-    if (wide < 0) {
-        ImGui::BeginDisabled();
-        ImGui::Button("Widescreen:  not available###wide", ImVec2(ImGui::GetContentRegionAvail().x, 0));
-        ImGui::EndDisabled();
-        ImGui::TextColored(kWarn, "The Fear & Hunger Widescreen Mod is not installed.");
-        ImGui::PushStyleColor(ImGuiCol_Text, kDim);
-        ImGui::TextWrapped("Widescreen needs the PC Widescreen Mod (1280x720) set up as a mod in sdmc:/switch/fh-nx/mods/ "
-                           "(see the README). Without it the game runs in its original 4:3.");
-        ImGui::PopStyleColor();
-    } else {
-        bool on = model_.rows()[wide].enabled, running = model_.mod(wide)->enabled && model_.masterActive();
-        if (ImGui::Button(on ? "Widescreen:  16:9 (Widescreen Mod)###wide" : "Widescreen:  off (original 4:3)###wide",
-                          ImVec2(ImGui::GetContentRegionAvail().x, 0)))
-            model_.toggle(wide);
-        on = model_.rows()[wide].enabled;
-        if (on != running || (on && !model_.masterActive()))
-            ImGui::TextColored(kWarn, model_.masterActive() ? "Only takes effect after the game is restarted: press Apply."
-                                                            : "Mods are switched off: tick Mods active, then Apply.");
-        ImGui::PushStyleColor(ImGuiCol_Text, kDim);
-        ImGui::TextWrapped("Uses the Widescreen Mod: a 1280x720 game area with its widened pictures and backgrounds. "
-                           "Same switch as its checkbox in the Mods tab.");
-        ImGui::PopStyleColor();
-    }
     ImGui::Spacing();
     // Language: the game as shipped (English) or a translation installed as a mod. Auto follows the console's language.
     {
@@ -303,11 +277,10 @@ void ModMenuUi::tabSystem() {
             if (const Mod* m = model_.mod(i))
                 if (!m->language.empty()) { running |= m->enabled && model_.masterActive(); staged |= model_.rows()[i].enabled; }
         if (model_.language() != model_.committedLanguage() || running != staged)
-            ImGui::TextColored(kWarn, "Only takes effect after the game is restarted: press Apply.");
+            ImGui::TextColored(kWarn, "Press Apply to restart with the new language.");
         ImGui::PushStyleColor(ImGuiCol_Text, kDim);
-        ImGui::TextWrapped(any ? "Translations are mods (see docs/MODS.md). Auto picks the console's language when a translation "
-                                 "for it is installed, else English. A new game is best after changing it."
-                               : "No translation installed: the game is in English. Translations are mods (see docs/MODS.md).");
+        ImGui::TextWrapped(any ? "Auto uses the console language if you have the translation installed. Otherwise the game runs in English."
+                               : "No translations installed. The game runs in English.");
         ImGui::PopStyleColor();
     }
     ImGui::Spacing();
@@ -340,20 +313,20 @@ void ModMenuUi::tabPlugins() {
 }
 
 void ModMenuUi::tabHelp() {
-    ImGui::TextWrapped("Hold - for 2 seconds in game to open this menu. The game pauses behind it.");
+    ImGui::TextWrapped("Hold - for 2 seconds to pause Termina and open this menu. Change tabs with L and R. Press B to resume.");
     ImGui::Spacing();
-    ImGui::TextWrapped("Changes are staged. Nothing happens until you press Apply; Reset throws them away.");
+    ImGui::TextWrapped("Controls, clock and overlay settings save immediately. Apply restarts the game to load mods and translations. "
+                       "Reset cancels pending mod changes.");
     ImGui::Spacing();
-    ImGui::TextWrapped("Apply restarts the game with the new mod set: it asks first, then goes back to the title screen. "
-                       "Save before you apply: progress since your last save is lost. Your save files are kept.");
+    ImGui::TextWrapped("Save before restarting. You lose progress since the last save. Your save files stay in "
+                       "sdmc:/switch/F2H2-nx/save/.");
     ImGui::Spacing();
-    ImGui::TextWrapped("A mod is a folder in sdmc:/switch/fh-nx/mods/ holding the mod's files the way they sit in the game's "
-                       "www folder on PC. A translation goes in sdmc:/switch/fh-nx/languages/<code>/ instead (fr, de...).");
+    ImGui::TextWrapped("Put each mod in its own folder under sdmc:/switch/F2H2-nx/mods/ using the game's www layout. "
+                       "Place translations in sdmc:/switch/F2H2-nx/languages/<code>/.");
     ImGui::Spacing();
     ImGui::TextColored(kWarn, "(saves)");
     ImGui::SameLine();
-    ImGui::TextWrapped("marks a mod that changes data existing saves depend on. Toggling it can "
-                       "break a save: back up first.");
+    ImGui::TextWrapped("marks a mod that changes data your saves depend on. Back up your saves before toggling it.");
 }
 
 void ModMenuUi::infoPane(ImVec2 pos, ImVec2 size) {
@@ -388,19 +361,19 @@ void ModMenuUi::infoPane(ImVec2 pos, ImVec2 size) {
     }
     if (tabId_ == 4 && settings_) {
         ImGui::TextUnformatted("CPU clock");
-        ImGui::TextColored(kDim, "default: Auto");
-        ImGui::TextWrapped("Auto runs at the console's own clock and steps up (1224, 1428, 1581, 1785 MHz) only while a busy map or "
-                           "battle needs it, then back down. A fixed clock is used the whole time. Higher clocks drain the battery "
-                           "faster; all of these are clocks the console itself offers. Off: the game never touches the clocks (no "
-                           "clock service at all), for a sys-clk / Horizon OC profile or anything else that manages them.");
+        ImGui::TextColored(kDim, "Off by default");
+        ImGui::TextWrapped("Off leaves the CPU clock to your console or clock manager. Auto requests higher speeds on busy maps. "
+                           "A fixed setting requests the same speed throughout play. Higher speeds use more battery.");
         ImGui::End();
         return;
     }
     if (tabId_ == 1 && controls_) {
         const auto& a = ControlsModel::actions()[control_];
         ImGui::TextUnformatted(a.label);
-        ImGui::TextColored(kDim, "default: %s", a.defaultButton);
+        ImGui::TextColored(kDim, "Default button   %s", buttonName(a.defaultButton).c_str());
         ImGui::TextWrapped("%s", a.help);
+        ImGui::Separator();
+        ImGui::TextWrapped("Move with the left stick or D-pad. Use L and R to change tabs and B to close this menu.");
         ImGui::End();
         return;
     }

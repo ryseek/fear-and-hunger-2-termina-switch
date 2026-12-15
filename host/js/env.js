@@ -28,23 +28,28 @@
   })();
 
   // ---- timers and animation frames, pumped from native once per frame via __tick ---------------
-  let timers = [], nextTimer = 1, frameCbs = [];
+  const timers = new Map();
+  let nextTimer = 1, frameCbs = [];
   function addTimer(fn, ms, repeat, args) {
-    const t = { id: nextTimer++, fn, due: nx.now() + Math.max(0, +ms || 0), ms: Math.max(1, +ms || 0), repeat, args };
-    timers.push(t);
-    return t.id;
+    const id = nextTimer++, delay = Math.max(0, +ms || 0);
+    timers.set(id, { id, fn, due: nx.now() + delay, ms: Math.max(1, delay), repeat, args });
+    return id;
   }
   g.setTimeout = (fn, ms, ...a) => addTimer(fn, ms, false, a);
   g.setInterval = (fn, ms, ...a) => addTimer(fn, ms, true, a);
-  g.clearTimeout = g.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
+  g.clearTimeout = g.clearInterval = (id) => { timers.delete(id); };
   g.requestAnimationFrame = (cb) => { frameCbs.push(cb); return frameCbs.length; };
   g.cancelAnimationFrame = () => {};
   g.__frameMs = 8;                                 // smoothed cost of one tick (timers + animation frame), for load shedding
   const __tickBody = function () {
     const now = nx.now();                          // always the clock timers were scheduled against, whatever the host passes
-    const due = timers.filter((t) => t.due <= now);
-    for (const t of due) {
-      if (t.repeat) t.due = now + t.ms; else timers = timers.filter((x) => x !== t);
+    // Asset bursts can complete hundreds of one-shots. Delete in place in
+    // insertion order, leaving timers created by callbacks for the next tick.
+    const cutoff = nextTimer;
+    for (const t of timers.values()) {
+      if (t.id >= cutoff) break;
+      if (t.due > now) continue;
+      if (t.repeat) t.due = now + t.ms; else timers.delete(t.id);
       try { t.fn(...t.args); } catch (e) { log("timer error: " + e + (e && e.stack ? " | " + e.stack : "")); }
     }
     if (g.__audioTick) g.__audioTick();
@@ -77,7 +82,7 @@
       nx.surfaceResize(this._s, this._w, this._h);
       this._ab = null;
     }
-    get _data() { return this._ab || (this._ab = nx.surfaceBuffer(this._s)); }   // live RGBA pixels, read by texImage2D
+    get _data() { return this._ab || (this._ab = nx.surfaceBuffer(this._s)); }   // live RGBA pixels on explicit access
     getContext(type) {
       if (type === "webgl" || type === "experimental-webgl") {
         this._gl = true;
@@ -166,13 +171,30 @@
     for (let i = 0; i < 16 && i < src.length; i++) out[16 + i] ^= parseInt(key[i], 16);
     return out.buffer;
   }
-  function readBinaryRel(rel) {
-    const dot = rel.lastIndexOf("."), ext = dot >= 0 ? rel.slice(dot).toLowerCase() : "";
+  function readUncached(rel, ext) {
     if (nx.modResolve) {
       const r = nx.modResolve(rel);
       if (r) { const b = nx.readBinary(r[0]); return b && ENC_EXT[ext] && !r[1] ? encryptPlain(b) : b; }
     }
     return nx.readBinary(nx.root + "/" + rel);
+  }
+  // MV opens a new request for every footstep. Keep up to 2 MiB of
+  // compressed effects in this session. Applying mods creates a fresh
+  // JS context, so a hit can also skip the VFS file probes.
+  const effects = new Map(), maxEffects = 16, maxEffectBytes = 128 * 1024;
+  function readBinaryRel(rel) {
+    const dot = rel.lastIndexOf("."), ext = dot >= 0 ? rel.slice(dot).toLowerCase() : "";
+    if (!rel.startsWith("audio/se/") || (ext !== ".rpgmvo" && ext !== ".ogg")) return readUncached(rel, ext);
+    let bytes = effects.get(rel);
+    if (bytes) {
+      effects.delete(rel); // Reinsert as most recently used.
+    } else {
+      bytes = readUncached(rel, ext);
+      if (!bytes || !bytes.byteLength || bytes.byteLength > maxEffectBytes) return bytes;
+      if (effects.size >= maxEffects) effects.delete(effects.keys().next().value);
+    }
+    effects.set(rel, bytes);
+    return bytes.slice(0); // Keep the cached bytes private, even on the first request.
   }
   g.__readBinaryRel = readBinaryRel;
 
@@ -319,11 +341,23 @@
     const v = element("video");
     v.volume = 1; v.muted = false; v.videoWidth = 0; v.videoHeight = 0; v.currentTime = 0; v.duration = 0; v.paused = true; v.src = "";
     v.onloadeddata = v.onended = v.onerror = null;
-    v.load = () => { v._m = openMovie(v.src); g.setTimeout(() => { if (typeof v.onloadeddata === "function") v.onloadeddata({ target: v }); }, 0); };
+    v.canPlayType = type => /video\/webm/i.test(type) ? "probably" : "";
+    v.ended = false;
+    v.load = () => {
+      // PIXI's YSP player appends a <source> child. Only open the decoder at
+      // play time, as Termina can preload a clip that it never plays via YSP.
+      const source = v.children.find(el => el.tagName === "SOURCE");
+      if (!v.src && source) v.src = source.src;
+      v.ended = false;
+      g.setTimeout(() => { if (typeof v.onloadeddata === "function") v.onloadeddata({ target: v }); }, 0);
+    };
     v.play = () => {
-      v.paused = false;
-      const end = () => { v.paused = true; if (typeof v.onended === "function") v.onended({ target: v }); };
-      if (v._m) playFhv(v._m, end); else g.setTimeout(end, 0);
+      if (!v.paused) return Promise.resolve();
+      v.paused = v.ended = false;
+      // Map129 polls source.ended rather than registering an onended callback.
+      const end = () => { v.paused = v.ended = true; if (typeof v.onended === "function") v.onended({ target: v }); };
+      const movie = openMovie(v.src);
+      if (movie) playFhv(movie, end); else g.setTimeout(end, 0);
       return Promise.resolve();
     };
     v.pause = () => { v.paused = true; };
@@ -350,7 +384,7 @@
   const STD = [BIT.A, BIT.B, BIT.Y, BIT.X, BIT.L, BIT.R, BIT.ZL, BIT.ZR, BIT.MINUS, BIT.PLUS, BIT.STICK_L, BIT.STICK_R, BIT.UP, BIT.DOWN, BIT.LEFT, BIT.RIGHT];
   const gamepad = { id: "Nintendo Switch", index: 0, connected: true, mapping: "standard", buttons: STD.map(() => ({ pressed: false, value: 0 })), axes: [0, 0, 0, 0] };
   // The pad map comes from the mods menu's Controls tab (controls.ini); the d-pad is fixed. A key not in MV's own list
-  // ("c", "t": Phase Step, torch) works as a button name because the game's plugins poll Input by name.
+  // (Termina's c, t, e and m) works as a button name because YEP_ButtonCommonEvents polls those symbols.
   g.__applyControls = function () {
     if (!nx.controls || !g.Input) return;
     let c = null;
@@ -397,7 +431,14 @@
       if (!nx.writeFile(savePath(k), v)) throw new Error("localStorage: write failed for " + k);
       cache.set(k, v);
     },
-    removeItem(k) { k = String(k); nx.removeFile(savePath(k)); cache.set(k, null); },
+    removeItem(k) {
+      k = String(k);
+      if (!nx.removeFile(savePath(k))) {
+        cache.delete(k);
+        if (this.getItem(k) != null) throw new Error("localStorage: remove failed for " + k);
+      }
+      cache.set(k, null);
+    },
     clear() {},
   };
 

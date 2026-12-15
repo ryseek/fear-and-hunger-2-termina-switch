@@ -6,7 +6,8 @@
 
 const std::vector<SettingsModel::CpuOption>& SettingsModel::cpuOptions() {
     static const std::vector<CpuOption> o = {
-        {-1, "Auto (only when needed)"}, {0, "Console default"}, {kOffCpu, "Off (game never touches clocks)"}, {1224, "1224 MHz"}, {1428, "1428 MHz"}, {1581, "1581 MHz"}, {1700, "1700 MHz"}, {1785, "1785 MHz"},
+        {kOffCpu, "Off (no override)"}, {0, "Console default"}, {kAutoCpu, "Auto (only when needed)"},
+        {1224, "1224 MHz"}, {1428, "1428 MHz"}, {1581, "1581 MHz"}, {1700, "1700 MHz"}, {1785, "1785 MHz"},
     };
     return o;
 }

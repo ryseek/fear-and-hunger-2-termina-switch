@@ -1,4 +1,5 @@
 #include "mods_menu.h"
+#include "termina.h"
 #include "cpu_boost.h"
 #include "mods_state.hpp"
 
@@ -208,7 +209,7 @@ extern "C" int menu_init(const char* ttfPath, const char* title) {
 
     if (s.settings) s.settings->onCpuChange = [](int mhz) { cpu_boost_set(mhz); };
     g.ui = std::make_unique<ModMenuUi>(*s.model, s.controls.get(), s.settings.get(), &g.debug);
-    g.title = title ? title : "Fear & Hunger";
+    g.title = title ? title : F2H2_TITLE;
     g.ready = true;
     return 1;
 }

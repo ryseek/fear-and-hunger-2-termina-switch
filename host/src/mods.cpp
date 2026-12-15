@@ -61,8 +61,8 @@ JSValue js_mod_resolve(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
     if (!rel) return JS_EXCEPTION;
     std::string logical = logicalName(rel);
     JS_FreeCString(ctx, rel);
-    auto r = s.vfs->resolve(logical);
-    if (!r || r->layer == 0) return JS_NULL;               // the base game: the caller's own path is right
+    auto r = s.vfs->resolveOverride(logical);
+    if (!r) return JS_NULL;
     JSValue a = JS_NewArray(ctx);
     JS_SetPropertyUint32(ctx, a, 0, JS_NewString(ctx, r->path.c_str()));
     JS_SetPropertyUint32(ctx, a, 1, JS_NewBool(ctx, r->encrypted));

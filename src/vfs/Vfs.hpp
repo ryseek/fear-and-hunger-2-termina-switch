@@ -23,7 +23,10 @@ public:
     // Replace the mod layers (lowest priority first). The base layer is untouched.
     void setMods(const std::vector<std::string>& dirs);
 
-    std::optional<Resolved> resolve(const std::string& logical) const;
+    std::optional<Resolved> resolve(const std::string& logical) const { return resolveFrom(logical, 0); }
+    // MV already knows the base file's exact name. Avoid SD probes for both
+    // the plain file and its encrypted twin when only an override matters.
+    std::optional<Resolved> resolveOverride(const std::string& logical) const { return resolveFrom(logical, 1); }
     bool exists(const std::string& logical) const { return resolve(logical).has_value(); }
 
     // Whole-file read; decrypts nothing, the caller checks Resolved::encrypted.
@@ -34,5 +37,6 @@ public:
     static std::optional<std::string> normalize(const std::string& logical);
 
 private:
+    std::optional<Resolved> resolveFrom(const std::string& logical, size_t first) const;
     std::vector<std::string> layers_;
 };

@@ -5,6 +5,7 @@
  *   log(str)  now() -> ms  sleep(ms)
  *   readFile(path) -> string|null (UTF-8, BOM stripped)    readBinary(path) -> ArrayBuffer|null
  *   writeFile(path, string|ArrayBuffer) -> bool            removeFile(path) -> bool    mkdir(path) -> bool
+ *   compressSave(json) -> MV-compatible Base64 string, or null to use the original compressor
  *   loadScript(path) -> true (global eval; an exception is logged, the script still counts as loaded) | null (unreadable)
  *   root                                                    the game's www/ directory
  * No libnx dependency. */
